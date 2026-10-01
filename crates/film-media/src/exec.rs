@@ -22,7 +22,9 @@ pub enum MediaError {
     #[error("`{tool}` produced no usable output\n{stderr}")]
     ToolProducedNothing { tool: String, stderr: String },
 
-    #[error("no font available for overlay text. Set FILM_LANG_FONT to a .ttf/.otf path, or pass --no-label")]
+    #[error(
+        "no font available for overlay text. Set FILM_LANG_FONT to a .ttf/.otf path, or pass --no-label"
+    )]
     NoFont,
 
     #[error("i/o error: {0}")]
@@ -140,5 +142,9 @@ pub fn run_bytes(tool: &str, args: &[String]) -> Result<Vec<u8>, MediaError> {
 
 /// Build a `-ss X -i path` prefix, placed before `-i` for fast seeking.
 pub fn input_args(path: &Path) -> Vec<String> {
-    vec!["-hide_banner".into(), "-i".into(), path.display().to_string()]
+    vec![
+        "-hide_banner".into(),
+        "-i".into(),
+        path.display().to_string(),
+    ]
 }

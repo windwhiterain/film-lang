@@ -4,7 +4,8 @@
 //! the only thing the renderer reads — SPEC C2. An agent never sees an
 //! ffmpeg argument; it never needs to.
 
-use super::time::{Frame, Fps};
+use super::anim::Curve;
+use super::time::{Fps, Frame};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -32,10 +33,18 @@ pub enum MediaKind {
     Video,
     AudioOnly,
     Image,
+    /// A numbered directory of still frames, e.g. `render/shot_0100.png`.
+    ///
+    /// Treated as video at a declared rate. The rate is not a property of the
+    /// files — a PNG sequence carries no timing — so it must be probed from the
+    /// pattern, never guessed from a file timestamp.
+    FrameSequence,
 }
 
 impl Default for MediaKind {
-    fn default() -> Self { Self::Video }
+    fn default() -> Self {
+        Self::Video
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -106,6 +115,15 @@ pub struct Asset {
     pub rights: Option<Rights>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shots: Vec<Shot>,
+    /// For a frame sequence: how many image files were found on disk.
+    ///
+    /// Recorded by the probe so the validator can compare it with the declared
+    /// length without touching the filesystem — `validate` is pure by design.
+    /// A sequence whose numbering has a hole is the case this exists for:
+    /// ffmpeg stops at the first missing index and reports success, so without
+    /// this the cut would silently be short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<u32>,
 }
 
 impl Asset {
@@ -147,7 +165,9 @@ pub struct Track {
 }
 
 impl Track {
-    pub fn kind_name(&self) -> &'static str { self.kind.name() }
+    pub fn kind_name(&self) -> &'static str {
+        self.kind.name()
+    }
 }
 
 // ---------------------------------------------------------------- clips
@@ -161,12 +181,20 @@ impl Track {
 pub enum Transition {
     Cut,
     /// Cross-dissolve. `frames` is counted in the *film's* rate.
-    Dissolve { frames: Frame },
-    FadeToBlack { frames: Frame },
-    FadeFromBlack { frames: Frame },
+    Dissolve {
+        frames: Frame,
+    },
+    FadeToBlack {
+        frames: Frame,
+    },
+    FadeFromBlack {
+        frames: Frame,
+    },
     /// Accepted by the schema so an agent can propose it, rejected by the
     /// renderer. SPEC: unimplemented means error, never a silent no-op.
-    Wipe { frames: Frame },
+    Wipe {
+        frames: Frame,
+    },
     DipToColor {
         frames: Frame,
         color: String,
@@ -222,7 +250,9 @@ pub enum Filter {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gamma: Option<f64>,
     },
-    Volume { gain_db: f64 },
+    Volume {
+        gain_db: f64,
+    },
     /// Fade the clip's own audio in/out, in seconds.
     AudioFade {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,9 +268,149 @@ pub enum Filter {
         #[serde(default)]
         y: u32,
     },
-    Scale { w: u32, h: u32 },
+    Scale {
+        w: u32,
+        h: u32,
+    },
     /// Degrees, counter-clockwise. 90/180/270 are snapped to the fast path.
-    Rotate { degrees: f64 },
+    Rotate {
+        degrees: f64,
+    },
+    /// A picture transform that varies over the cut.
+    ///
+    /// Every animated property is an independent [`Curve`], so a move can
+    /// pan on one curve and zoom on another with different interpolation. A
+    /// property left as `None` holds the corresponding static filter's value,
+    /// or zero when no static filter set one.
+    Motion(Motion),
+}
+
+/// Animated transform properties for one clip.
+///
+/// The static `Crop`/`Scale`/`Rotate` filters and `Motion` are alternatives,
+/// not a stack: a clip uses one or the other, and the validator rejects a clip
+/// carrying both, because the order they would compose in is a guess rather
+/// than a decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+pub struct Motion {
+    /// Pan offset in output pixels. `x` and `y` are separate curves so a move
+    /// can be horizontal while the vertical stays put.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<Curve>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<Curve>,
+    /// Scale factor. 1.0 is unscaled; 2.0 doubles the picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<Curve>,
+    /// Rotation in degrees, counter-clockwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate: Option<Curve>,
+    /// Crop window in output pixels, animated. Gives a moving-window reveal
+    /// over a larger source, which is the frame-accurate way to do a digital
+    /// push-in without resampling artefacts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<CropCurve>,
+}
+
+/// A crop rectangle whose edges each vary over the cut.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CropCurve {
+    pub w: Curve,
+    pub h: Curve,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<Curve>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<Curve>,
+}
+
+impl Motion {
+    /// True when no property is animated, i.e. the motion carries no
+    /// information and the renderer should not emit a chain for it.
+    pub fn is_empty(&self) -> bool {
+        self.x.is_none()
+            && self.y.is_none()
+            && self.scale.is_none()
+            && self.rotate.is_none()
+            && self.crop.is_none()
+    }
+
+    /// Every curve in this motion, paired with the property it drives.
+    ///
+    /// The validator walks this so a rule about "curves" is written once
+    /// instead of five times, and so a newly added property cannot silently
+    /// escape validation.
+    pub fn curves(&self) -> Vec<(&'static str, &Curve)> {
+        let mut out: Vec<(&'static str, &Curve)> = Vec::new();
+        if let Some(c) = &self.x {
+            out.push(("x", c));
+        }
+        if let Some(c) = &self.y {
+            out.push(("y", c));
+        }
+        if let Some(c) = &self.scale {
+            out.push(("scale", c));
+        }
+        if let Some(c) = &self.rotate {
+            out.push(("rotate", c));
+        }
+        if let Some(cc) = &self.crop {
+            out.push(("crop.w", &cc.w));
+            out.push(("crop.h", &cc.h));
+            if let Some(c) = &cc.x {
+                out.push(("crop.x", c));
+            }
+            if let Some(c) = &cc.y {
+                out.push(("crop.y", c));
+            }
+        }
+        out
+    }
+}
+
+/// Speed over the life of a clip.
+///
+/// A constant speed is a two-key linear curve, so the animated form is a strict
+/// superset of the scalar `Clip.speed` and needs no separate code path at
+/// either end. The two are mutually exclusive on a clip; the validator rejects
+/// a clip that sets both, since there is no correct way to combine a scalar
+/// with a curve.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Speed {
+    /// Playback rate over time. Above 1.0 is faster (shorter), below is slower.
+    pub curve: Curve,
+}
+
+impl Speed {
+    /// The mean rate, used to predict a clip's timeline length.
+    ///
+    /// This is an *estimate* for non-uniform speeds: the true length comes from
+    /// integrating the curve, which the renderer does when it lays out
+    /// segments. Reporting an honest estimate here keeps `total_frames`
+    /// meaningful without pretending an animated speed has one number.
+    pub fn mean(&self) -> f64 {
+        if self.curve.keys.is_empty() {
+            return 1.0;
+        }
+        if self.curve.keys.len() == 1 {
+            return self.curve.keys[0].value;
+        }
+        let first = self.curve.keys[0];
+        let last = self.curve.keys[self.curve.keys.len() - 1];
+        if last.at <= first.at {
+            return last.value;
+        }
+        let span = (last.at.0 - first.at.0) as f64;
+        // Time-weighted mean: each key's value counts for the interval it
+        // governs. Trapezoidal, so a linear ramp reports its own midpoint. This
+        // is right for every interpolation mode, including `discrete`, whose
+        // step function integrates to exactly the same sum.
+        let mut acc = 0.0;
+        for w in self.curve.keys.windows(2) {
+            let dt = (w[1].at.0 - w[0].at.0) as f64;
+            acc += (w[0].value + w[1].value) * 0.5 * dt;
+        }
+        (acc / span).max(f64::EPSILON)
+    }
 }
 
 // ---------------------------------------------------------------- captions
@@ -254,7 +424,9 @@ pub enum CaptionPosition {
 }
 
 impl Default for CaptionPosition {
-    fn default() -> Self { Self::Bottom }
+    fn default() -> Self {
+        Self::Bottom
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -277,7 +449,9 @@ pub struct CaptionStyle {
     pub position: CaptionPosition,
 }
 
-fn is_default_pos(p: &CaptionPosition) -> bool { *p == CaptionPosition::Bottom }
+fn is_default_pos(p: &CaptionPosition) -> bool {
+    *p == CaptionPosition::Bottom
+}
 
 /// Text shown over the picture. Lives on a `Caption` track, so it has a
 /// `src_in`/`src_out`/`at` like anything else and participates in overlap
@@ -309,6 +483,10 @@ pub struct Clip {
     /// why `speed_round_trips_as_one` exists in the tests below.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub speed: f64,
+    /// Speed that varies over the clip. Mutually exclusive with `speed`;
+    /// the validator rejects a clip that sets both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_curve: Option<Speed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_in: Option<Transition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -323,15 +501,40 @@ pub struct Clip {
     pub evidence: Option<String>,
 }
 
-fn is_one(x: &f64) -> bool { *x == 1.0 }
-fn one() -> f64 { 1.0 }
+fn is_one(x: &f64) -> bool {
+    *x == 1.0
+}
+fn one() -> f64 {
+    1.0
+}
 
 impl Clip {
-    pub fn is_caption(&self) -> bool { self.caption.is_some() }
+    pub fn is_caption(&self) -> bool {
+        self.caption.is_some()
+    }
 
     /// Source length in frames, at the asset's rate.
     pub fn source_frames(&self) -> Frame {
         Frame(self.src_out.0 - self.src_in.0)
+    }
+
+    /// The playback rate this clip runs at, whether constant or animated.
+    ///
+    /// A clip with a `speed_curve` reports the curve's time-weighted mean. That
+    /// is an estimate for a non-uniform ramp, and the renderer replaces it with
+    /// an exact per-frame integration when it builds the graph — this exists so
+    /// that length estimates, overlap checks and `total_frames` stay sane
+    /// before rendering rather than reading zero.
+    pub fn effective_speed(&self) -> f64 {
+        match &self.speed_curve {
+            Some(s) => s.mean(),
+            None => self.speed.max(f64::EPSILON),
+        }
+    }
+
+    /// True when the clip's rate changes over its own length.
+    pub fn has_animated_speed(&self) -> bool {
+        self.speed_curve.is_some()
     }
 
     /// How much timeline this clip occupies, at the film rate.
@@ -340,7 +543,7 @@ impl Clip {
     /// so the pair plays `a + b - transition` frames in total.
     pub fn timeline_frames(&self, asset_fps: Fps, film_fps: Fps) -> Frame {
         let src_secs = asset_fps.frames_to_seconds(self.source_frames().0);
-        Frame(film_fps.seconds_to_frames(src_secs / self.speed.max(f64::EPSILON)))
+        Frame(film_fps.seconds_to_frames(src_secs / self.effective_speed()))
     }
 }
 
@@ -356,11 +559,17 @@ pub struct AudioTarget {
     pub loudness_range: f64,
 }
 
-fn default_lra() -> f64 { 7.0 }
+fn default_lra() -> f64 {
+    7.0
+}
 
 impl Default for AudioTarget {
     fn default() -> Self {
-        Self { integrated_lufs: -14.0, true_peak_db: -1.0, loudness_range: 7.0 }
+        Self {
+            integrated_lufs: -14.0,
+            true_peak_db: -1.0,
+            loudness_range: 7.0,
+        }
     }
 }
 
@@ -382,8 +591,12 @@ pub struct Output {
     pub audio_bitrate: String,
 }
 
-fn default_crf() -> u32 { 18 }
-fn default_abr() -> String { "192k".to_string() }
+fn default_crf() -> u32 {
+    18
+}
+fn default_abr() -> String {
+    "192k".to_string()
+}
 
 impl Output {
     pub fn from_meta(meta: &Meta) -> Self {
@@ -445,6 +658,15 @@ impl Film {
         self.assets.iter().find(|a| a.id == id)
     }
 
+    /// Mutable access to one asset, by id.
+    ///
+    /// Present because a probe result has to land somewhere: adding an asset
+    /// fills in what the scan found, and editing one corrects what a later scan
+    /// disagrees with.
+    pub fn asset_mut(&mut self, id: &str) -> Option<&mut Asset> {
+        self.assets.iter_mut().find(|a| a.id == id)
+    }
+
     pub fn track(&self, id: &str) -> Option<&Track> {
         self.tracks.iter().find(|t| t.id == id)
     }
@@ -460,7 +682,9 @@ impl Film {
     }
 
     pub fn clip(&self, id: &str) -> Option<&Clip> {
-        self.tracks.iter().find_map(|t| t.clips.iter().find(|c| c.id == id))
+        self.tracks
+            .iter()
+            .find_map(|t| t.clips.iter().find(|c| c.id == id))
     }
 
     /// Mutable access to one clip, by index.
@@ -470,12 +694,10 @@ impl Film {
     /// borrow of one of its clips, and callers that genuinely need both want
     /// to edit them in two steps anyway.
     pub fn locate_clip(&self, id: &str) -> Option<(usize, usize)> {
-        self.tracks.iter().enumerate().find_map(|(ti, t)| {
-            t.clips
-                .iter()
-                .position(|c| c.id == id)
-                .map(|ci| (ti, ci))
-        })
+        self.tracks
+            .iter()
+            .enumerate()
+            .find_map(|(ti, t)| t.clips.iter().position(|c| c.id == id).map(|ci| (ti, ci)))
     }
 
     pub fn clip_mut(&mut self, id: &str) -> Option<&mut Clip> {
@@ -489,21 +711,16 @@ impl Film {
         for t in &self.tracks {
             for c in &t.clips {
                 let secs = match (&t.kind, &c.asset) {
-                    (TrackKind::Caption, _) => {
-                        self.meta.fps.frames_to_seconds(c.source_frames().0)
-                    }
+                    (TrackKind::Caption, _) => self.meta.fps.frames_to_seconds(c.source_frames().0),
                     (_, a) if !a.is_empty() => match self.asset(a) {
                         // Unknown assets are an error, not a zero-length clip; the
                         // validator reports it, and here we just stop extending.
-                        Some(asset) => asset
-                            .media
-                            .fps
-                            .frames_to_seconds(c.source_frames().0),
+                        Some(asset) => asset.media.fps.frames_to_seconds(c.source_frames().0),
                         None => continue,
                     },
                     _ => continue,
                 };
-                let len = Frame(self.meta.fps.seconds_to_frames(secs / c.speed.max(f64::EPSILON)));
+                let len = Frame(self.meta.fps.seconds_to_frames(secs / c.effective_speed()));
                 end = end.max(c.at.saturating_add(len));
             }
         }
@@ -543,6 +760,7 @@ mod tests {
             },
             rights: None,
             shots: Vec::new(),
+            frames: None,
         }
     }
 
@@ -561,6 +779,7 @@ mod tests {
                     src_out: Frame(240),
                     at: Frame(0),
                     speed: 1.0,
+                    speed_curve: None,
                     transition_in: None,
                     filters: vec![],
                     caption: None,
@@ -574,6 +793,7 @@ mod tests {
                     src_out: Frame(480),
                     at: Frame(240),
                     speed: 1.0,
+                    speed_curve: None,
                     transition_in: None,
                     filters: vec![],
                     caption: None,
@@ -595,10 +815,27 @@ mod tests {
 
     #[test]
     fn fps_survives_json_as_a_string() {
-        let f = Film::new("ntsc", Fps { num: 24000, den: 1001 }, 1920, 1080);
+        let f = Film::new(
+            "ntsc",
+            Fps {
+                num: 24000,
+                den: 1001,
+            },
+            1920,
+            1080,
+        );
         let json = f.to_json().unwrap();
-        assert!(json.contains("24000/1001"), "fps must stay human-readable: {json}");
-        assert_eq!(Film::from_json(&json).unwrap().meta.fps, Fps { num: 24000, den: 1001 });
+        assert!(
+            json.contains("24000/1001"),
+            "fps must stay human-readable: {json}"
+        );
+        assert_eq!(
+            Film::from_json(&json).unwrap().meta.fps,
+            Fps {
+                num: 24000,
+                den: 1001
+            }
+        );
     }
 
     #[test]
@@ -609,8 +846,7 @@ mod tests {
     #[test]
     fn transition_does_not_extend_the_timeline() {
         let mut f = film_with_two_clips();
-        f.tracks[0].clips[1].transition_in =
-            Some(Transition::Dissolve { frames: Frame(24) });
+        f.tracks[0].clips[1].transition_in = Some(Transition::Dissolve { frames: Frame(24) });
         // A dissolve cross-fades across the cut; total is unchanged.
         assert_eq!(f.total_frames(), Frame(480));
     }
@@ -651,9 +887,13 @@ mod tests {
             src_out: Frame(48),
             at: Frame(0),
             speed: 1.0,
+            speed_curve: None,
             transition_in: None,
             filters: vec![],
-            caption: Some(CaptionBody { text: "你好".into(), style: None }),
+            caption: Some(CaptionBody {
+                text: "你好".into(),
+                style: None,
+            }),
             intent: None,
             evidence: None,
         };

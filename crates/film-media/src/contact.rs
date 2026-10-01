@@ -9,7 +9,7 @@
 //! API key, no GPU, and no network to do it.
 
 use crate::exec::{self, MediaError};
-use film_ir::{Film, Frame, Fps, TrackKind};
+use film_ir::{Film, Fps, Frame, TrackKind};
 use std::path::{Path, PathBuf};
 
 /// Cap on cells in one sheet. Past this the PNG is unreadable and useless,
@@ -90,10 +90,7 @@ fn select_expr(indices: &[i64]) -> String {
     // `eq(n\,12)+eq(n\,40)...` — exact and deterministic. A modulo would be
     // shorter but drifts whenever the source rate and the probed frame count
     // disagree by one, which they routinely do.
-    let parts: Vec<String> = indices
-        .iter()
-        .map(|i| format!("eq(n\\,{i})"))
-        .collect();
+    let parts: Vec<String> = indices.iter().map(|i| format!("eq(n\\,{i})")).collect();
     parts.join("+")
 }
 
@@ -122,7 +119,9 @@ impl Default for SheetOptions {
 
 impl SheetOptions {
     /// Rows implied by the cell count and column count.
-    pub fn rows(&self) -> usize { self.count.div_ceil(self.cols.max(1)) }
+    pub fn rows(&self) -> usize {
+        self.count.div_ceil(self.cols.max(1))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +196,11 @@ pub fn contact_sheet(
         });
     }
 
-    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 16.0 / 9.0 };
+    let aspect = if aspect.is_finite() && aspect > 0.0 {
+        aspect
+    } else {
+        16.0 / 9.0
+    };
     let cell_w = opts.cell_width;
     let cell_h = ((cell_w as f64 / aspect).round() as u32).max(2);
     // Even dimensions keep the tile filter's chroma alignment happy.
@@ -207,10 +210,7 @@ pub fn contact_sheet(
     let cols = opts.cols.clamp(1, indices.len().max(1));
     let rows = indices.len().div_ceil(cols);
 
-    let mut chain = format!(
-        "select='{}',scale={cell_w}:{cell_h}",
-        select_expr(&indices)
-    );
+    let mut chain = format!("select='{}',scale={cell_w}:{cell_h}", select_expr(&indices));
     if opts.label {
         let font = opts
             .font
@@ -237,10 +237,7 @@ pub fn contact_sheet(
     ];
     exec::run("ffmpeg", &args)?;
 
-    let times = indices
-        .iter()
-        .map(|i| Frame(*i).timecode(fps))
-        .collect();
+    let times = indices.iter().map(|i| Frame(*i).timecode(fps)).collect();
 
     Ok(SheetInfo {
         out: out.to_path_buf(),
@@ -383,8 +380,18 @@ mod tests {
     #[test]
     fn shot_indices_pick_shot_centres() {
         let shots = vec![
-            film_ir::Shot { index: 0, start: Frame(0), end: Frame(100), score: None },
-            film_ir::Shot { index: 1, start: Frame(100), end: Frame(300), score: None },
+            film_ir::Shot {
+                index: 0,
+                start: Frame(0),
+                end: Frame(100),
+                score: None,
+            },
+            film_ir::Shot {
+                index: 1,
+                start: Frame(100),
+                end: Frame(300),
+                score: None,
+            },
         ];
         assert_eq!(shot_indices(&shots), vec![50, 200]);
     }
@@ -406,7 +413,11 @@ mod tests {
 
     #[test]
     fn rows_follow_from_cells_and_columns() {
-        let o = SheetOptions { count: 20, cols: 6, ..Default::default() };
+        let o = SheetOptions {
+            count: 20,
+            cols: 6,
+            ..Default::default()
+        };
         assert_eq!(o.rows(), 4);
     }
 
@@ -414,8 +425,22 @@ mod tests {
     fn columns_never_exceed_the_number_of_cells() {
         // A one-shot source with --count 12 must not produce a 6-wide grid
         // with five empty slots; an agent reads that as missing footage.
-        let v = shot_indices(&[film_ir::Shot { index: 0, start: Frame(0), end: Frame(100), score: None }]);
+        let v = shot_indices(&[film_ir::Shot {
+            index: 0,
+            start: Frame(0),
+            end: Frame(100),
+            score: None,
+        }]);
         assert_eq!(v.len(), 1);
-        assert_eq!(SheetOptions { count: 12, cols: 6, ..Default::default() }.cols.min(v.len()), 1);
+        assert_eq!(
+            SheetOptions {
+                count: 12,
+                cols: 6,
+                ..Default::default()
+            }
+            .cols
+            .min(v.len()),
+            1
+        );
     }
 }

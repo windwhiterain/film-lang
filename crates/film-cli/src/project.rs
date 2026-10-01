@@ -99,7 +99,9 @@ pub fn relativize(root: &Path, path: &Path) -> String {
 }
 
 /// A work directory for sidecars: the ASS file, contact sheets, probes.
-pub fn workdir(root: &Path) -> PathBuf { root.join(".film-lang") }
+pub fn workdir(root: &Path) -> PathBuf {
+    root.join(".film-lang")
+}
 
 pub fn next_id<T, F: Fn(&T) -> &str>(items: &[T], prefix: &str, f: F) -> String {
     let mut n = 1;

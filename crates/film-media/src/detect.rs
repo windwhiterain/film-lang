@@ -6,7 +6,7 @@
 //! gate that disagrees with the industry.
 
 use crate::exec::{self, MediaError};
-use film_ir::{Frame, Fps, Shot};
+use film_ir::{Fps, Frame, Shot};
 use std::path::Path;
 
 /// A time span in seconds, plus the source it came from.
@@ -17,7 +17,9 @@ pub struct Span {
 }
 
 impl Span {
-    pub fn duration(&self) -> f64 { (self.end - self.start).max(0.0) }
+    pub fn duration(&self) -> f64 {
+        (self.end - self.start).max(0.0)
+    }
 }
 
 /// Shot boundaries from ffmpeg's scene-change score.
@@ -25,14 +27,8 @@ impl Span {
 /// `threshold` is the minimum score to call a cut; 0.30 is a reasonable
 /// documentary default. Frames land on the boundary time converted into the
 /// asset's own rate, so a shot list is frame-accurate.
-pub fn detect_shots(
-    path: &Path,
-    fps: Fps,
-    threshold: f64,
-) -> Result<Vec<Shot>, MediaError> {
-    let vf = format!(
-        "select='gt(scene,{threshold})',metadata=print:file=-",
-    );
+pub fn detect_shots(path: &Path, fps: Fps, threshold: f64) -> Result<Vec<Shot>, MediaError> {
+    let vf = format!("select='gt(scene,{threshold})',metadata=print:file=-",);
     let args = vec![
         "-hide_banner".to_string(),
         "-nostats".to_string(),
@@ -67,17 +63,39 @@ pub fn detect_shots(
         .iter()
         .map(|t| Frame(fps.seconds_to_frames(*t)))
         .collect();
-    Ok(bounds.into_iter().enumerate().map(|(i, start)| Shot { index: i as u32, start, end: Frame(0), score: None }).collect())
+    Ok(bounds
+        .into_iter()
+        .enumerate()
+        .map(|(i, start)| Shot {
+            index: i as u32,
+            start,
+            end: Frame(0),
+            score: None,
+        })
+        .collect())
 }
 
 /// Close a partial shot list against a known duration, so every shot has a
 /// real `end` and indices are contiguous from zero.
 pub fn close_shots(mut shots: Vec<Shot>, total_frames: Frame) -> Vec<Shot> {
     if shots.is_empty() {
-        return vec![Shot { index: 0, start: Frame(0), end: total_frames, score: None }];
+        return vec![Shot {
+            index: 0,
+            start: Frame(0),
+            end: total_frames,
+            score: None,
+        }];
     }
     if shots[0].start.0 > 0 {
-        shots.insert(0, Shot { index: 0, start: Frame(0), end: Frame(0), score: None });
+        shots.insert(
+            0,
+            Shot {
+                index: 0,
+                start: Frame(0),
+                end: Frame(0),
+                score: None,
+            },
+        );
     }
     for i in 0..shots.len() {
         shots[i].end = shots.get(i + 1).map(|n| n.start).unwrap_or(total_frames);
@@ -124,7 +142,11 @@ pub fn detect_silence(
         "-".to_string(),
     ];
     let out = exec::run("ffmpeg", &args)?;
-    Ok(parse_span_lines(&out.stderr, "silence_start:", "silence_end:"))
+    Ok(parse_span_lines(
+        &out.stderr,
+        "silence_start:",
+        "silence_end:",
+    ))
 }
 
 /// `silencedetect` line parsing, split out so it can be tested without a
@@ -191,9 +213,7 @@ pub const BLACK_ZERO_LUMA: f64 = 0.001;
 /// The `blackdetect` filter for a given policy. Split out so the wiring can be
 /// tested without spawning ffmpeg.
 pub fn blackdetect_filter(min_duration: f64, pixel_black_th: f64) -> String {
-    format!(
-        "blackdetect=d={min_duration}:pix_th={pixel_black_th}:pic_th={BLACK_FRAME_RATIO}"
-    )
+    format!("blackdetect=d={min_duration}:pix_th={pixel_black_th}:pic_th={BLACK_FRAME_RATIO}")
 }
 
 /// Black-frame runs, from `blackdetect`.
@@ -245,7 +265,11 @@ pub fn detect_freeze(
         "-".to_string(),
     ];
     let out = exec::run("ffmpeg", &args)?;
-    Ok(parse_span_lines(&out.stderr, "freeze_start:", "freeze_end:"))
+    Ok(parse_span_lines(
+        &out.stderr,
+        "freeze_start:",
+        "freeze_end:",
+    ))
 }
 
 /// Pull the number that follows `key` on a detector log line.
@@ -315,7 +339,13 @@ mod tests {
     fn parses_black_spans() {
         let s = parse_span_lines(BLACK, "black_start:", "black_end:");
         assert_eq!(s.len(), 2);
-        assert_eq!(s[0], Span { start: 0.0, end: 1.2 });
+        assert_eq!(
+            s[0],
+            Span {
+                start: 0.0,
+                end: 1.2
+            }
+        );
         assert!((s[1].duration() - 1.5).abs() < 1e-9);
     }
 
@@ -360,7 +390,13 @@ mod tests {
     fn parses_silence_spans() {
         let s = parse_silence(SILENCE);
         assert_eq!(s.len(), 2);
-        assert_eq!(s[0], Span { start: 2.5, end: 4.75 });
+        assert_eq!(
+            s[0],
+            Span {
+                start: 2.5,
+                end: 4.75
+            }
+        );
     }
 
     #[test]
@@ -377,7 +413,13 @@ mod tests {
         // A start, then a later unrelated end for a *different* detector run.
         let text = "black_start: 3\nblack_end: 9\n";
         let s = parse_span_lines(text, "black_start:", "black_end:");
-        assert_eq!(s, vec![Span { start: 3.0, end: 9.0 }]);
+        assert_eq!(
+            s,
+            vec![Span {
+                start: 3.0,
+                end: 9.0
+            }]
+        );
     }
 
     #[test]
@@ -389,10 +431,22 @@ mod tests {
     /// with one. Both spellings must yield a number.
     #[test]
     fn value_is_found_with_or_without_a_space_after_the_colon() {
-        assert_eq!(value_after_key("[b] black_start:0 rest", "black_start:"), Some(0.0));
-        assert_eq!(value_after_key("[b] black_start: 2.5 rest", "black_start:"), Some(2.5));
-        assert_eq!(value_after_key("[s] silence_end: 4.75 | d: 2.25", "silence_end:"), Some(4.75));
-        assert_eq!(value_after_key("[s] silence_start:2.5", "silence_start:"), Some(2.5));
+        assert_eq!(
+            value_after_key("[b] black_start:0 rest", "black_start:"),
+            Some(0.0)
+        );
+        assert_eq!(
+            value_after_key("[b] black_start: 2.5 rest", "black_start:"),
+            Some(2.5)
+        );
+        assert_eq!(
+            value_after_key("[s] silence_end: 4.75 | d: 2.25", "silence_end:"),
+            Some(4.75)
+        );
+        assert_eq!(
+            value_after_key("[s] silence_start:2.5", "silence_start:"),
+            Some(2.5)
+        );
         assert_eq!(value_after_key("nothing here", "black_start:"), None);
     }
 
@@ -424,6 +478,14 @@ mod tests {
     fn no_boundaries_means_one_shot() {
         let shots = shots_from_bounds(&[], Frame(500));
         assert_eq!(shots.len(), 1);
-        assert_eq!(shots[0], Shot { index: 0, start: Frame(0), end: Frame(500), score: None });
+        assert_eq!(
+            shots[0],
+            Shot {
+                index: 0,
+                start: Frame(0),
+                end: Frame(500),
+                score: None
+            }
+        );
     }
 }

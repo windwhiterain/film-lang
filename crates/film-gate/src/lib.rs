@@ -1,4 +1,4 @@
-﻿//! `film-gate` — deterministic quality gates.
+//! `film-gate` — deterministic quality gates.
 //!
 //! A gate here is a function from a rendered file to a list of numbers with
 //! limits attached. Nothing consults a language model, nothing asks whether a
@@ -27,7 +27,9 @@ pub struct GateReport {
 }
 
 impl GateReport {
-    pub fn passed(&self) -> bool { self.error_count == 0 }
+    pub fn passed(&self) -> bool {
+        self.error_count == 0
+    }
 
     pub fn to_json(&self) -> serde_json::Value {
         json!({
@@ -140,7 +142,10 @@ pub fn run(
             .then_with(|| a.message.cmp(&b.message))
     });
 
-    let error_count = findings.iter().filter(|f| f.severity == Severity::Error).count();
+    let error_count = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .count();
     let warning_count = findings.len() - error_count;
 
     Ok(GateReport {

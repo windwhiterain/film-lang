@@ -8,7 +8,7 @@
 //! direction for a check whose whole job is to catch a caption hidden behind a
 //! platform's own UI.
 
-use film_ir::{CaptionBody, CaptionPosition, CaptionStyle, Frame, Fps, TrackKind, Film};
+use film_ir::{CaptionBody, CaptionPosition, CaptionStyle, Film, Fps, Frame, TrackKind};
 
 /// Inset from each edge, as a fraction of the frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,7 +21,12 @@ pub struct SafeArea {
 
 impl SafeArea {
     pub const fn new(top: f64, bottom: f64, left: f64, right: f64) -> Self {
-        Self { top, bottom, left, right }
+        Self {
+            top,
+            bottom,
+            left,
+            right,
+        }
     }
 }
 
@@ -37,19 +42,43 @@ pub struct Profile {
 pub const PROFILES: &[Profile] = &[
     // EBU R95 action safe (5%) is the stricter broadcast default; title safe
     // is 10%. R95 requires 3.5% but 5% is the common practice target.
-    Profile { name: "broadcast", safe: SafeArea::new(0.05, 0.05, 0.05, 0.05), target_lufs: -23.0 },
+    Profile {
+        name: "broadcast",
+        safe: SafeArea::new(0.05, 0.05, 0.05, 0.05),
+        target_lufs: -23.0,
+    },
     // TikTok / Reels / Shorts: right rail of action buttons, bottom caption
     // and progress bar, top status chips.
-    Profile { name: "tiktok", safe: SafeArea::new(0.12, 0.22, 0.06, 0.18), target_lufs: -14.0 },
+    Profile {
+        name: "tiktok",
+        safe: SafeArea::new(0.12, 0.22, 0.06, 0.18),
+        target_lufs: -14.0,
+    },
     // Douyin is the same layout class as TikTok; kept as its own name so a
     // report can say which platform it was checked against.
-    Profile { name: "douyin", safe: SafeArea::new(0.12, 0.22, 0.06, 0.18), target_lufs: -14.0 },
+    Profile {
+        name: "douyin",
+        safe: SafeArea::new(0.12, 0.22, 0.06, 0.18),
+        target_lufs: -14.0,
+    },
     // YouTube overlays controls in the lower ~10% and a title strip at the top.
-    Profile { name: "youtube", safe: SafeArea::new(0.10, 0.10, 0.05, 0.05), target_lufs: -14.0 },
+    Profile {
+        name: "youtube",
+        safe: SafeArea::new(0.10, 0.10, 0.05, 0.05),
+        target_lufs: -14.0,
+    },
     // Bilibili: player controls and danmaku at the bottom.
-    Profile { name: "bilibili", safe: SafeArea::new(0.08, 0.12, 0.04, 0.10), target_lufs: -14.0 },
+    Profile {
+        name: "bilibili",
+        safe: SafeArea::new(0.08, 0.12, 0.04, 0.10),
+        target_lufs: -14.0,
+    },
     // Bare master: nothing but the image area, for archive delivery.
-    Profile { name: "master", safe: SafeArea::new(0.0, 0.0, 0.0, 0.0), target_lufs: -23.0 },
+    Profile {
+        name: "master",
+        safe: SafeArea::new(0.0, 0.0, 0.0, 0.0),
+        target_lufs: -23.0,
+    },
 ];
 
 pub fn profile_by_name(name: &str) -> Option<&'static Profile> {
@@ -58,7 +87,10 @@ pub fn profile_by_name(name: &str) -> Option<&'static Profile> {
 
 impl Default for Profile {
     fn default() -> Self {
-        *PROFILES.iter().find(|p| p.name == "master").expect("master profile exists")
+        *PROFILES
+            .iter()
+            .find(|p| p.name == "master")
+            .expect("master profile exists")
     }
 }
 
@@ -126,7 +158,14 @@ pub fn caption_box(
     let left = (w - block_w) / 2.0;
     let right = left + block_w;
 
-    CaptionBox { top, bottom, left, right, lines, font_size }
+    CaptionBox {
+        top,
+        bottom,
+        left,
+        right,
+        lines,
+        font_size,
+    }
 }
 
 /// Every caption clip in the film, with the frame it occupies.
@@ -162,18 +201,27 @@ pub fn pop_severity(pop_ratio: f64) -> film_ir::Severity {
 }
 
 /// Timecode helper kept here so gates and the CLI agree on formatting.
-pub fn tc(f: Frame, fps: Fps) -> String { f.timecode(fps) }
+pub fn tc(f: Frame, fps: Fps) -> String {
+    f.timecode(fps)
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn style(pos: CaptionPosition, size: u32) -> CaptionStyle {
-        CaptionStyle { position: pos, font_size: Some(size), ..Default::default() }
+        CaptionStyle {
+            position: pos,
+            font_size: Some(size),
+            ..Default::default()
+        }
     }
 
     fn body(t: &str) -> CaptionBody {
-        CaptionBody { text: t.into(), style: None }
+        CaptionBody {
+            text: t.into(),
+            style: None,
+        }
     }
 
     #[test]
@@ -184,8 +232,16 @@ mod tests {
 
     #[test]
     fn a_bottom_caption_sits_low() {
-        let b = caption_box(&body("hello"), &style(CaptionPosition::Bottom, 64), 1920, 1080);
-        assert!(b.bottom > 1000.0, "bottom should be near the lower edge: {b:?}");
+        let b = caption_box(
+            &body("hello"),
+            &style(CaptionPosition::Bottom, 64),
+            1920,
+            1080,
+        );
+        assert!(
+            b.bottom > 1000.0,
+            "bottom should be near the lower edge: {b:?}"
+        );
         assert!(b.bottom <= 1080.0 && b.top > 0.0);
     }
 
@@ -205,7 +261,10 @@ mod tests {
             1080,
         );
         assert!(long.lines > short.lines);
-        assert!(long.top < short.top, "a taller block reaches higher up the frame");
+        assert!(
+            long.top < short.top,
+            "a taller block reaches higher up the frame"
+        );
     }
 
     #[test]
@@ -213,10 +272,18 @@ mod tests {
         // Long text on a 9:16 frame in a bottom position is exactly the case
         // that disappears behind TikTok's own caption UI.
         let long = "这是一段很长的中文字幕".repeat(6);
-        let b = caption_box(&body(&long), &style(CaptionPosition::Bottom, 72), 1080, 1920);
+        let b = caption_box(
+            &body(&long),
+            &style(CaptionPosition::Bottom, 72),
+            1080,
+            1920,
+        );
         let safe = profile_by_name("tiktok").unwrap().safe;
         let safe_top = 1920.0 * (1.0 - safe.bottom);
-        assert!(b.top < safe_top, "expected the block to breach the safe line: {b:?} vs {safe_top}");
+        assert!(
+            b.top < safe_top,
+            "expected the block to breach the safe line: {b:?} vs {safe_top}"
+        );
     }
 
     #[test]

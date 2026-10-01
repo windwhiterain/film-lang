@@ -6,7 +6,7 @@
 //! platform safe area, so where they land has to be predictable.
 
 use crate::RenderError;
-use film_ir::{CaptionBody, CaptionPosition, CaptionStyle, Frame, Fps};
+use film_ir::{CaptionBody, CaptionPosition, CaptionStyle, Fps, Frame};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -64,16 +64,26 @@ fn alignment(p: CaptionPosition) -> u8 {
 /// actually is. A caption that is legible at 1080p is unreadable at 720p, and
 /// the safe-area gate is downstream of this.
 fn style_line(style: &CaptionStyle, height: u32) -> String {
-    let font = style.font.clone().unwrap_or_else(|| "Noto Sans CJK SC".to_string());
+    let font = style
+        .font
+        .clone()
+        .unwrap_or_else(|| "Noto Sans CJK SC".to_string());
     // Treat a supplied size as pixels at 1080p unless it is already tiny,
     // in which case take it literally.
     let raw = style.font_size.unwrap_or(64) as f64;
-    let size = if raw <= 12.0 { raw } else { raw * height as f64 / 1080.0 };
+    let size = if raw <= 12.0 {
+        raw
+    } else {
+        raw * height as f64 / 1080.0
+    };
     let size = size.round().max(8.0);
 
     let primary = ass_color(style.color.as_deref().unwrap_or("#FFFFFF"), "#FFFFFF");
     let outline = ass_color(style.outline.as_deref().unwrap_or("#000000"), "#000000");
-    let back = ass_color(style.back_color.as_deref().unwrap_or("#00000000"), "#00000000");
+    let back = ass_color(
+        style.back_color.as_deref().unwrap_or("#00000000"),
+        "#00000000",
+    );
     let pos = style.position;
 
     let margin_v = (height as f64 * 0.06).round() as u32;
@@ -215,11 +225,17 @@ mod tests {
 
     #[test]
     fn font_size_scales_with_frame_height() {
-        let s = CaptionStyle { font_size: Some(64), ..Default::default() };
+        let s = CaptionStyle {
+            font_size: Some(64),
+            ..Default::default()
+        };
         let at1080 = style_line(&s, 1080);
         let at720 = style_line(&s, 720);
         assert!(at1080.contains(",64,"), "got {at1080}");
-        assert!(at720.contains(",43,"), "64px at 1080p is ~43px at 720p: {at720}");
+        assert!(
+            at720.contains(",43,"),
+            "64px at 1080p is ~43px at 720p: {at720}"
+        );
     }
 
     #[test]
@@ -230,7 +246,10 @@ mod tests {
         let caps = vec![(
             Frame(0),
             Frame(48),
-            CaptionBody { text: "第一行".into(), style: None },
+            CaptionBody {
+                text: "第一行".into(),
+                style: None,
+            },
         )];
         write_ass(&caps, Fps { num: 24, den: 1 }, 1920, 1080, &out).unwrap();
         let text = std::fs::read_to_string(&out).unwrap();

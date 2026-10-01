@@ -5,7 +5,7 @@ use crate::project;
 use clap::Args;
 use film_gate::{GateOptions, profile_by_name};
 use film_ir::{
-    Asset, AudioTarget, CaptionBody, CaptionPosition, CaptionStyle, Clip, Filter, Frame, Fps,
+    Asset, AudioTarget, CaptionBody, CaptionPosition, CaptionStyle, Clip, Filter, Fps, Frame,
     Rights, Shot, Track, TrackKind, Transition, schema::schema_with_notes,
 };
 use film_media::{SheetMode, SheetOptions};
@@ -32,7 +32,9 @@ fn fps_of(raw: &str) -> Result<Fps, CliError> {
     })
 }
 
-fn default_out(name: &str) -> PathBuf { PathBuf::from("out").join(name) }
+fn default_out(name: &str) -> PathBuf {
+    PathBuf::from("out").join(name)
+}
 
 // ---------------------------------------------------------------- args
 
@@ -151,7 +153,6 @@ pub struct GateArgs {
 
 // ---------------------------------------------------------------- top level
 
-
 pub fn schema(a: &SchemaArgs, out: &Out) -> Result<(), CliError> {
     let v = schema_with_notes();
     if let Some(p) = &a.out {
@@ -251,7 +252,9 @@ pub fn diff(a: &DiffArgs, out: &Out) -> Result<(), CliError> {
     }
     for t in &fa.tracks {
         for c in &t.clips {
-            let Some((_, other)) = fb.find_clip(&c.id) else { continue };
+            let Some((_, other)) = fb.find_clip(&c.id) else {
+                continue;
+            };
             let mut fields = Vec::new();
             if c.src_in != other.src_in || c.src_out != other.src_out {
                 fields.push(format!(
@@ -268,7 +271,7 @@ pub fn diff(a: &DiffArgs, out: &Out) -> Result<(), CliError> {
                     c.transition_in, other.transition_in
                 ));
             }
-            if c.speed != other.speed {
+            if c.speed != other.speed || c.speed_curve != other.speed_curve {
                 fields.push(format!("speed {} -> {}", c.speed, other.speed));
             }
             if c.intent != other.intent {
@@ -297,9 +300,15 @@ pub fn diff(a: &DiffArgs, out: &Out) -> Result<(), CliError> {
         human.push_str(&format!(
             "\n  ~ {}: {}",
             c["clip"].as_str().unwrap_or(""),
-            c["fields"].as_array().map(|a| {
-                a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join("; ")
-            }).unwrap_or_default()
+            c["fields"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|v| v.as_str().unwrap_or("").to_string())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .unwrap_or_default()
         ));
     }
 
@@ -359,7 +368,12 @@ pub fn skeleton(a: &SkeletonArgs, out: &Out) -> Result<(), CliError> {
     } else {
         Some(encoder)
     };
-    film.tracks.push(Track { id: "V1".into(), kind: TrackKind::Video, muted: false, clips: vec![] });
+    film.tracks.push(Track {
+        id: "V1".into(),
+        kind: TrackKind::Video,
+        muted: false,
+        clips: vec![],
+    });
 
     if let Some(src) = &a.asset {
         if !src.exists() {
@@ -386,6 +400,7 @@ pub fn skeleton(a: &SkeletonArgs, out: &Out) -> Result<(), CliError> {
             media: media.clone(),
             rights: None,
             shots: vec![],
+            frames: None,
         });
         film.tracks[0].clips.push(Clip {
             id: "c1".into(),
@@ -394,6 +409,7 @@ pub fn skeleton(a: &SkeletonArgs, out: &Out) -> Result<(), CliError> {
             src_out: out_f,
             at: Frame(0),
             speed: 1.0,
+            speed_curve: None,
             transition_in: None,
             filters: vec![],
             caption: None,
@@ -503,9 +519,8 @@ pub fn patch(a: &PatchArgs, fallback: &Path, out: &Out) -> Result<(), CliError> 
     let dest = a.out.clone().unwrap_or_else(|| ir.clone());
     let mut film = load_strict(&ir)?;
 
-    let raw = std::fs::read_to_string(&a.patch).map_err(|e| {
-        CliError::usage(format!("cannot read patch `{}`: {e}", a.patch.display()))
-    })?;
+    let raw = std::fs::read_to_string(&a.patch)
+        .map_err(|e| CliError::usage(format!("cannot read patch `{}`: {e}", a.patch.display())))?;
     let p: PatchDoc = serde_json::from_str(&raw).map_err(|e| {
         CliError::usage(format!(
             "`{}` is not a valid patch: {e}\n\
@@ -524,7 +539,9 @@ pub fn patch(a: &PatchArgs, fallback: &Path, out: &Out) -> Result<(), CliError> 
         if let Some(f) = meta.get("fps") {
             film.meta.fps = f
                 .as_str()
-                .ok_or_else(|| CliError::usage("meta.fps must be a string like \"24\" or \"24000/1001\""))?
+                .ok_or_else(|| {
+                    CliError::usage("meta.fps must be a string like \"24\" or \"24000/1001\"")
+                })?
                 .parse()
                 .map_err(|e| CliError::usage(format!("meta.fps: {e}")))?;
         }
@@ -555,7 +572,10 @@ pub fn patch(a: &PatchArgs, fallback: &Path, out: &Out) -> Result<(), CliError> 
             let v = serde_json::to_value(&body)?;
             match film.assets.iter_mut().find(|a| a.id == id) {
                 Some(existing) => {
-                    let mut j = serde_json::to_value(&existing)?.as_object().cloned().unwrap_or_default();
+                    let mut j = serde_json::to_value(&existing)?
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default();
                     if let Some(incoming) = v.as_object() {
                         for (k, val) in incoming {
                             j.insert(k.clone(), val.clone());
@@ -647,7 +667,9 @@ pub fn patch(a: &PatchArgs, fallback: &Path, out: &Out) -> Result<(), CliError> 
                             "audio" => TrackKind::Audio,
                             "caption" => TrackKind::Caption,
                             other => {
-                                return Err(CliError::usage(format!("unknown track kind `{other}`")));
+                                return Err(CliError::usage(format!(
+                                    "unknown track kind `{other}`"
+                                )));
                             }
                         },
                         muted: v.get("muted").and_then(|x| x.as_bool()).unwrap_or(false),
@@ -686,7 +708,12 @@ pub fn patch(a: &PatchArgs, fallback: &Path, out: &Out) -> Result<(), CliError> 
 
     project::save_atomic(&film, &dest)?;
     out.ok(
-        format!("patched {} -> {}\n  {}", a.patch.display(), dest.display(), changes.join("\n  ")),
+        format!(
+            "patched {} -> {}\n  {}",
+            a.patch.display(),
+            dest.display(),
+            changes.join("\n  ")
+        ),
         json!({"ok": true, "ir": dest.display().to_string(), "applied": changes,
                "warning_count": report.warning_count, "issues": report.issues}),
     );
@@ -694,7 +721,11 @@ pub fn patch(a: &PatchArgs, fallback: &Path, out: &Out) -> Result<(), CliError> 
 }
 
 /// Apply a clips object: keys are clip ids, `null` removes, an object merges.
-fn patch_clips(track: &mut Track, clips: &serde_json::Value, changes: &mut Vec<String>) -> Result<(), CliError> {
+fn patch_clips(
+    track: &mut Track,
+    clips: &serde_json::Value,
+    changes: &mut Vec<String>,
+) -> Result<(), CliError> {
     let map = clips
         .as_object()
         .ok_or_else(|| CliError::usage("`clips` must be an object keyed by clip id"))?;
@@ -707,23 +738,24 @@ fn patch_clips(track: &mut Track, clips: &serde_json::Value, changes: &mut Vec<S
         let v = serde_json::to_value(body)?;
         match track.clips.iter_mut().find(|c| &c.id == cid) {
             Some(existing) => {
-                let mut j = serde_json::to_value(&existing)?.as_object().cloned().unwrap_or_default();
+                let mut j = serde_json::to_value(&existing)?
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
                 if let Some(incoming) = v.as_object() {
                     for (k, val) in incoming {
                         j.insert(k.clone(), val.clone());
                     }
                 }
-                *existing = serde_json::from_value(serde_json::Value::Object(j)).map_err(|e| {
-                    CliError::usage(format!("clip `{cid}`: {e}"))
-                })?;
+                *existing = serde_json::from_value(serde_json::Value::Object(j))
+                    .map_err(|e| CliError::usage(format!("clip `{cid}`: {e}")))?;
                 changes.push(format!("clip {cid}: updated"));
             }
             None => {
                 let mut obj = v.as_object().cloned().unwrap_or_default();
                 obj.insert("id".into(), json!(cid));
-                let c: Clip = serde_json::from_value(serde_json::Value::Object(obj)).map_err(|e| {
-                    CliError::usage(format!("clip `{cid}`: {e}"))
-                })?;
+                let c: Clip = serde_json::from_value(serde_json::Value::Object(obj))
+                    .map_err(|e| CliError::usage(format!("clip `{cid}`: {e}")))?;
                 track.clips.push(c);
                 changes.push(format!("clip {cid}: added"));
             }
@@ -782,7 +814,9 @@ pub fn run(a: &RunArgs, fallback: &Path, out: &Out) -> Result<(), CliError> {
         out.ok(
             format!(
                 "{} frame(s), {:.2}s — not rendered (--plan-only)\n{}",
-                plan.total_frames.0, plan.duration_secs, plan.command_line()
+                plan.total_frames.0,
+                plan.duration_secs,
+                plan.command_line()
             ),
             json!({"ok": true, "phase": "plan", "rendered": false, "plan": plan.to_json()}),
         );
@@ -793,7 +827,11 @@ pub fn run(a: &RunArgs, fallback: &Path, out: &Out) -> Result<(), CliError> {
 
     if a.skip_gate {
         out.ok(
-            format!("rendered {} — {} frames (gates skipped)", dest.display(), done.total_frames.0),
+            format!(
+                "rendered {} — {} frames (gates skipped)",
+                dest.display(),
+                done.total_frames.0
+            ),
             json!({"ok": true, "phase": "render", "output": dest.display().to_string(),
                    "total_frames": done.total_frames.0, "gated": false, "warnings": done.warnings}),
         );
@@ -804,16 +842,30 @@ pub fn run(a: &RunArgs, fallback: &Path, out: &Out) -> Result<(), CliError> {
     let profile = profile_by_name(&profile_name).ok_or_else(|| {
         CliError::usage(format!(
             "unknown profile `{profile_name}`. Available: {}",
-            film_gate::PROFILES.iter().map(|p| p.name).collect::<Vec<_>>().join(", ")
+            film_gate::PROFILES
+                .iter()
+                .map(|p| p.name)
+                .collect::<Vec<_>>()
+                .join(", ")
         ))
     })?;
-    let mut opts = GateOptions { profile: *profile, ..Default::default() };
+    let mut opts = GateOptions {
+        profile: *profile,
+        ..Default::default()
+    };
     if let Some(only) = &a.only {
         let known = film_gate::all_gates();
-        let list: Vec<String> = only.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let list: Vec<String> = only
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         for g in &list {
             if !known.iter().any(|k| k.eq_ignore_ascii_case(g)) {
-                return Err(CliError::usage(format!("unknown gate `{g}`. Available: {}", known.join(", "))));
+                return Err(CliError::usage(format!(
+                    "unknown gate `{g}`. Available: {}",
+                    known.join(", ")
+                )));
             }
         }
         opts.run = list;
@@ -829,7 +881,10 @@ pub fn run(a: &RunArgs, fallback: &Path, out: &Out) -> Result<(), CliError> {
         out.ok(g.render(), payload);
         Ok(())
     } else {
-        let e = CliError::Reported("run:gate", format!("{} gate error(s) in {}", g.error_count, dest.display()));
+        let e = CliError::Reported(
+            "run:gate",
+            format!("{} gate error(s) in {}", g.error_count, dest.display()),
+        );
         out.verdict(g.render(), payload, &e);
         Err(e)
     }
@@ -837,9 +892,8 @@ pub fn run(a: &RunArgs, fallback: &Path, out: &Out) -> Result<(), CliError> {
 
 /// Load with a parse error that is actually useful to whoever wrote the file.
 fn load_strict(path: &Path) -> Result<film_ir::Film, CliError> {
-    let text = std::fs::read_to_string(path).map_err(|e| {
-        CliError::usage(format!("cannot read `{}`: {e}", path.display()))
-    })?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| CliError::usage(format!("cannot read `{}`: {e}", path.display())))?;
     film_ir::Film::from_json(&text).map_err(|e| {
         CliError::usage(format!(
             "`{}` is not a valid film document:\n{e}\n\
@@ -874,6 +928,21 @@ pub struct AssetAdd {
     /// The id clips will reference.
     #[arg(long)]
     id: Option<String>,
+    /// Read a directory of numbered stills as one clip.
+    ///
+    /// Takes either the directory (`render/`) or a printf pattern over it
+    /// (`render/frame_%05d.png`); both name the same thing, and the width is
+    /// taken from the files on disk either way. The pattern derived from the
+    /// files is what gets written to the project.
+    #[arg(long, default_value_t = false)]
+    sequence: bool,
+    /// Playback rate for `--sequence`, e.g. `24` or `30000/1001`.
+    ///
+    /// Required with `--sequence`. A PNG carries no timing, so there is nothing
+    /// to probe; picking a plausible default would make every sequence the
+    /// wrong length without saying so.
+    #[arg(long)]
+    fps: Option<Fps>,
     /// Detect shots while adding.
     #[arg(long, default_value_t = false)]
     shots: bool,
@@ -934,19 +1003,28 @@ pub fn asset(a: &AssetCmd, path: &Path, root: &Path, out: &Out) -> Result<(), Cl
                 out.ok(
                     f.assets
                         .iter()
-                        .map(|x| format!("{:<10} {:>8.2}s  {}  {}", x.id, x.media.duration, x.media.fps, x.path))
+                        .map(|x| {
+                            format!(
+                                "{:<10} {:>8.2}s  {}  {}",
+                                x.id, x.media.duration, x.media.fps, x.path
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join("\n"),
                     list,
                 );
             }
             AssetCmd::Show { id } => {
-                let x = f
-                    .asset(id)
-                    .ok_or_else(|| CliError::Usage(format!(
+                let x = f.asset(id).ok_or_else(|| {
+                    CliError::Usage(format!(
                         "no asset `{id}`. Known: {}",
-                        f.assets.iter().map(|a| a.id.as_str()).collect::<Vec<_>>().join(", ")
-                    )))?;
+                        f.assets
+                            .iter()
+                            .map(|a| a.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                })?;
                 out.ok(format!("{}", serde_json::to_string_pretty(x)?), x);
             }
             AssetCmd::Probe { file } => {
@@ -982,7 +1060,14 @@ pub fn asset(a: &AssetCmd, path: &Path, root: &Path, out: &Out) -> Result<(), Cl
                 let human = x
                     .shots
                     .iter()
-                    .map(|s| format!("shot {:<4} {} -> {}", s.index, s.start.timecode(x.media.fps), s.end.timecode(x.media.fps)))
+                    .map(|s| {
+                        format!(
+                            "shot {:<4} {} -> {}",
+                            s.index,
+                            s.start.timecode(x.media.fps),
+                            s.end.timecode(x.media.fps)
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
                 out.ok(human, json!({"id": id, "shots": x.shots}));
@@ -994,10 +1079,18 @@ pub fn asset(a: &AssetCmd, path: &Path, root: &Path, out: &Out) -> Result<(), Cl
                     .find(|x| x.id == r.id)
                     .ok_or_else(|| CliError::Usage(format!("no asset `{}`", r.id)))?;
                 let e = x.rights.get_or_insert_with(Rights::default);
-                if let Some(v) = r.source.clone() { e.source = Some(v); }
-                if let Some(v) = r.license.clone() { e.license = Some(v); }
-                if let Some(v) = r.attribution.clone() { e.attribution = Some(v); }
-                if let Some(v) = r.note.clone() { e.note = Some(v); }
+                if let Some(v) = r.source.clone() {
+                    e.source = Some(v);
+                }
+                if let Some(v) = r.license.clone() {
+                    e.license = Some(v);
+                }
+                if let Some(v) = r.attribution.clone() {
+                    e.attribution = Some(v);
+                }
+                if let Some(v) = r.note.clone() {
+                    e.note = Some(v);
+                }
                 out.ok(format!("rights recorded for `{}`", r.id), &x.rights);
             }
             _ => unreachable!(),
@@ -1006,16 +1099,81 @@ pub fn asset(a: &AssetCmd, path: &Path, root: &Path, out: &Out) -> Result<(), Cl
     };
 
     // ---- add
-    if !add.file.exists() {
-        return Err(CliError::Usage(format!("no such file: {}", add.file.display())));
+    // A frame sequence may be named either by its directory or by the printf
+    // pattern over it, because both are what a person actually has to hand:
+    // the directory when browsing a render folder, the pattern when copying it
+    // off a renderer's output line. The pattern is what the IR stores, but the
+    // directory is what has to be scanned, so a pattern is reduced to its
+    // parent here and the width is re-derived from the files either way.
+    let sequence_dir = if add.sequence {
+        Some(sequence_directory(&add.file))
+    } else {
+        None
+    };
+    match &sequence_dir {
+        Some(dir) if !dir.is_dir() => {
+            return Err(CliError::Usage(format!(
+                "no frame sequence directory at {}",
+                dir.display()
+            )));
+        }
+        None if !add.file.exists() => {
+            return Err(CliError::Usage(format!(
+                "no such file: {}",
+                add.file.display()
+            )));
+        }
+        _ => {}
     }
-    let media = film_media::probe(&add.file)?;
+    // A numbered frame sequence is probed differently from a media file: the
+    // length is a file count, not a container duration, and the rate has to be
+    // declared because a PNG carries no timing of its own.
+    let (media, frames, stored_path, gaps) = match &sequence_dir {
+        Some(dir) => {
+            let fps = add.fps.ok_or_else(|| {
+                CliError::Usage(
+                    "--sequence needs --fps: a frame sequence has no intrinsic rate, and \
+                     guessing one makes every shot the wrong length."
+                        .to_string(),
+                )
+            })?;
+            let scan = film_media::scan_sequence(dir, None)?;
+            let info = film_media::probe_sequence(dir, fps)?;
+            let pattern = film_media::sequence_pattern(dir, &scan);
+            (info, Some(scan.len() as u32), pattern, scan.gaps)
+        }
+        None => (
+            film_media::probe(&add.file)?,
+            None,
+            add.file.clone(),
+            Vec::new(),
+        ),
+    };
     if media.duration <= 0.0 {
         return Err(CliError::Usage(format!(
             "`{}` probed to a zero duration. Is it a media file?",
-            add.file.display()
+            stored_path.display()
         )));
     }
+    // Reported, not refused. A hole does not make the directory unusable — a
+    // second render pass may be about to fill it — but it does make a render
+    // refuse, and saying so here beats letting the user find out at the end.
+    let gap_note = if gaps.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n⚠ numbering hole{}: frame{} {} missing. `film-lang run` will refuse \
+             until {} restored, because ffmpeg stops at the first gap and renders short \
+             without an error.",
+            if gaps.len() == 1 { "" } else { "s" },
+            if gaps.len() == 1 { "" } else { "s" },
+            gaps.iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            if gaps.len() == 1 { "it is" } else { "they are" },
+        )
+    };
     let id = add.id.clone().unwrap_or_else(|| {
         add.file
             .file_stem()
@@ -1025,7 +1183,7 @@ pub fn asset(a: &AssetCmd, path: &Path, root: &Path, out: &Out) -> Result<(), Cl
 
     let mut shots: Vec<Shot> = Vec::new();
     if add.shots {
-        let bounds = film_media::detect_shots(&add.file, media.fps, add.threshold)?;
+        let bounds = film_media::detect_shots(&stored_path, media.fps, add.threshold)?;
         shots = film_media::shots_from_bounds(
             &bounds.iter().map(|s| s.start).collect::<Vec<_>>(),
             Frame(media.fps.seconds_to_frames(media.duration)),
@@ -1039,10 +1197,17 @@ pub fn asset(a: &AssetCmd, path: &Path, root: &Path, out: &Out) -> Result<(), Cl
         )));
     }
 
-    let rights = add.source.clone().or(add.license.clone()).or(add.attribution.clone());
+    let rights = add
+        .source
+        .clone()
+        .or(add.license.clone())
+        .or(add.attribution.clone());
     f.assets.push(Asset {
         id: id.clone(),
-        path: project::relativize(root, &add.file),
+        // For a sequence this is the pattern, not the directory: the width and
+        // the prefix were derived from the files, so what is stored here is a
+        // pattern that is known to match something.
+        path: project::relativize(root, &stored_path),
         media,
         rights: rights.map(|_| Rights {
             source: add.source.clone(),
@@ -1051,6 +1216,7 @@ pub fn asset(a: &AssetCmd, path: &Path, root: &Path, out: &Out) -> Result<(), Cl
             note: None,
         }),
         shots,
+        frames,
     });
     let shot_count = f.asset(&id).map(|a| a.shots.len()).unwrap_or(0);
     project::save(&f, path)?;
@@ -1058,15 +1224,43 @@ pub fn asset(a: &AssetCmd, path: &Path, root: &Path, out: &Out) -> Result<(), Cl
     out.ok(
         format!(
             "added asset `{id}` — {duration:.2}s at {fps} ({frames} frames), \
-             {shot_count} shot(s)\n\
+             {shot_count} shot(s){gap_note}\n\
              next: film-lang clip add --track V1 --asset {id} --in 0 --out 5s --at 0",
             duration = f.asset(&id).map(|x| x.media.duration).unwrap_or(0.0),
-            fps = f.asset(&id).map(|x| x.media.fps).unwrap_or(Fps { num: 24, den: 1 }),
+            fps = f
+                .asset(&id)
+                .map(|x| x.media.fps)
+                .unwrap_or(Fps { num: 24, den: 1 }),
             frames = f.asset(&id).map(|x| x.duration_frames().0).unwrap_or(0),
         ),
-        json!({"ok": true, "id": id, "shots": shot_count}),
+        json!({
+            "ok": true,
+            "id": id,
+            "shots": shot_count,
+            "path": f.asset(&id).map(|x| x.path.clone()).unwrap_or_default(),
+            "frames_on_disk": frames,
+            "gaps": gaps,
+        }),
     );
     Ok(())
+}
+
+/// The directory a `--sequence` path names.
+///
+/// A printf pattern such as `render/frame_%05d.png` is reduced to `render/`;
+/// anything else is taken as the directory itself. The pattern's width is
+/// deliberately not read here — the files are the authority, and a user who
+/// typed the wrong width still gets a pattern that matches.
+fn sequence_directory(path: &Path) -> PathBuf {
+    let is_pattern = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains('%'));
+    if is_pattern {
+        path.parent().map(Path::to_path_buf).unwrap_or_default()
+    } else {
+        path.to_path_buf()
+    }
 }
 
 // ---------------------------------------------------------------- tracks
@@ -1078,7 +1272,11 @@ pub enum TrackCmd {
     /// List tracks and clip counts.
     List,
     /// Mute or unmute a track.
-    Mute { id: String, #[arg(long, default_value_t = true)] muted: bool },
+    Mute {
+        id: String,
+        #[arg(long, default_value_t = true)]
+        muted: bool,
+    },
 }
 
 pub fn track(a: &TrackCmd, path: &Path, out: &Out) -> Result<(), CliError> {
@@ -1098,7 +1296,12 @@ pub fn track(a: &TrackCmd, path: &Path, out: &Out) -> Result<(), CliError> {
             if f.track(id).is_some() {
                 return Err(CliError::Usage(format!("track `{id}` already exists")));
             }
-            f.tracks.push(Track { id: id.clone(), kind, muted: false, clips: vec![] });
+            f.tracks.push(Track {
+                id: id.clone(),
+                kind,
+                muted: false,
+                clips: vec![],
+            });
             project::save(&f, path)?;
             out.done(format!("added {kind:?} track `{id}`"));
         }
@@ -1118,7 +1321,15 @@ pub fn track(a: &TrackCmd, path: &Path, out: &Out) -> Result<(), CliError> {
             out.ok(
                 f.tracks
                     .iter()
-                    .map(|t| format!("{:<6} {:?}  {} clip(s){}", t.id, t.kind, t.clips.len(), if t.muted { "  [muted]" } else { "" }))
+                    .map(|t| {
+                        format!(
+                            "{:<6} {:?}  {} clip(s){}",
+                            t.id,
+                            t.kind,
+                            t.clips.len(),
+                            if t.muted { "  [muted]" } else { "" }
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
                 list,
@@ -1130,7 +1341,10 @@ pub fn track(a: &TrackCmd, path: &Path, out: &Out) -> Result<(), CliError> {
                 .ok_or_else(|| CliError::Usage(format!("no track `{id}`")))?;
             tr.muted = *muted;
             project::save(&f, path)?;
-            out.done(format!("track `{id}` is now {}", if *muted { "muted" } else { "live" }));
+            out.done(format!(
+                "track `{id}` is now {}",
+                if *muted { "muted" } else { "live" }
+            ));
         }
     }
     Ok(())
@@ -1148,19 +1362,49 @@ pub enum ClipCmd {
         track: Option<String>,
     },
     /// Change a clip's source range.
-    Range { clip: String, #[arg(long)] r#in: String, #[arg(long)] out: String },
+    Range {
+        clip: String,
+        #[arg(long)]
+        r#in: String,
+        #[arg(long)]
+        out: String,
+    },
     /// Move a clip in time or to another track.
-    Move { clip: String, #[arg(long)] at: Option<String>, #[arg(long)] to: Option<String> },
+    Move {
+        clip: String,
+        #[arg(long)]
+        at: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+    },
     /// Rename a clip id.
-    Rename { clip: String, #[arg(long)] to: String },
+    Rename {
+        clip: String,
+        #[arg(long)]
+        to: String,
+    },
     /// Record why this cut exists.
-    Intent { clip: String, #[arg(long)] text: String },
+    Intent {
+        clip: String,
+        #[arg(long)]
+        text: String,
+    },
     /// Set playback speed.
-    Speed { clip: String, #[arg(long)] speed: f64 },
+    Speed {
+        clip: String,
+        #[arg(long)]
+        speed: f64,
+    },
     /// Blend this clip in from the previous one on the same track.
     Transition(TransitionArgs),
     /// Attach a typed effect.
-    Filter { clip: String, #[arg(long)] op: String, #[arg(long)] value: Option<String> },
+    Filter {
+        clip: String,
+        #[arg(long)]
+        op: String,
+        #[arg(long)]
+        value: Option<String>,
+    },
     /// Remove a clip.
     Remove { clip: String },
 }
@@ -1212,11 +1456,13 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
         ClipCmd::Add(c) => {
             let asset = f
                 .asset(&c.asset)
-                .ok_or_else(|| CliError::Usage(format!(
-                    "no asset `{asset}`. Register it with \
+                .ok_or_else(|| {
+                    CliError::Usage(format!(
+                        "no asset `{asset}`. Register it with \
                      `film-lang asset add <file> --id {asset}`.",
-                    asset = c.asset
-                )))?
+                        asset = c.asset
+                    ))
+                })?
                 .clone();
             let track_id = c.track.clone();
             if f.track(&track_id).is_none() {
@@ -1227,9 +1473,9 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
             let src_in = t(&c.r#in, asset.media.fps, "the in-point")?;
             let src_out = t(&c.out, asset.media.fps, "the out-point")?;
             let at = t(&c.at, film_fps, "the timeline position")?;
-            let id = c.id.clone().unwrap_or_else(|| {
-                project::next_id(&all_clips(&f), "c", |s| s)
-            });
+            let id =
+                c.id.clone()
+                    .unwrap_or_else(|| project::next_id(&all_clips(&f), "c", |s| s));
             if f.find_clip(&id).is_some() {
                 return Err(CliError::Usage(format!("clip id `{id}` is already used")));
             }
@@ -1240,30 +1486,36 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
                     tr.clips
                         .iter()
                         .map(|cl| {
-                            cl.at.saturating_add(film_ir::clip_len(&f, cl).unwrap_or(Frame(0)))
+                            cl.at
+                                .saturating_add(film_ir::clip_len(&f, cl).unwrap_or(Frame(0)))
                         })
                         .max()
                         .unwrap_or(Frame(0))
                 })
                 .unwrap_or(Frame(0));
 
+            f.track_mut(&track_id).unwrap().clips.push(Clip {
+                id: id.clone(),
+                asset: c.asset.clone(),
+                src_in,
+                src_out,
+                at,
+                speed: c.speed,
+                // `clip add` builds a fresh clip from scalar flags, so there
+                // is no incoming curve to carry. Curves reach the IR through
+                // a patch document, not through this command — SPEC C9 keeps
+                // new syntax in the IR rather than growing the CLI surface.
+                speed_curve: None,
+                transition_in: None,
+                filters: vec![],
+                caption: None,
+                intent: c.intent.clone(),
+                evidence: c.evidence.clone(),
+            });
             f.track_mut(&track_id)
                 .unwrap()
                 .clips
-                .push(Clip {
-                    id: id.clone(),
-                    asset: c.asset.clone(),
-                    src_in,
-                    src_out,
-                    at,
-                    speed: c.speed,
-                    transition_in: None,
-                    filters: vec![],
-                    caption: None,
-                    intent: c.intent.clone(),
-                    evidence: c.evidence.clone(),
-                });
-            f.track_mut(&track_id).unwrap().clips.sort_by_key(|c| c.at.0);
+                .sort_by_key(|c| c.at.0);
             project::save(&f, path)?;
 
             let suggest = if at.0 < next_end.0 {
@@ -1275,7 +1527,10 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
             } else {
                 String::new()
             };
-            out.ok(format!("added clip `{id}` on {track_id}{suggest}"), json!({"ok": true, "id": id, "track": track_id}));
+            out.ok(
+                format!("added clip `{id}` on {track_id}{suggest}"),
+                json!({"ok": true, "id": id, "track": track_id}),
+            );
         }
 
         ClipCmd::List { track } => {
@@ -1289,7 +1544,12 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
                     }
                 }
                 for c in &tr.clips {
-                    rows.push((tr.id.clone(), tr.kind_name(), c, film_ir::clip_len(&f, c).unwrap_or(Frame(0))));
+                    rows.push((
+                        tr.id.clone(),
+                        tr.kind_name(),
+                        c,
+                        film_ir::clip_len(&f, c).unwrap_or(Frame(0)),
+                    ));
                 }
             }
 
@@ -1307,6 +1567,12 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
                         "src_out": c.src_out.0,
                         "transition_in": c.transition_in,
                         "speed": c.speed,
+                        "speed_curve": c.speed_curve.as_ref().map(|s| serde_json::json!({
+                            "interp": s.curve.interp.name(),
+                            "timebase": s.curve.timebase.name(),
+                            "keys": s.curve.keys.len(),
+                            "mean": s.mean(),
+                        })),
                         "intent": c.intent,
                     })
                 })
@@ -1340,7 +1606,9 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
                     .asset
                     .clone();
                 f.asset(&id)
-                    .ok_or_else(|| CliError::Usage(format!("clip `{clip}` names unknown asset `{id}`")))?
+                    .ok_or_else(|| {
+                        CliError::Usage(format!("clip `{clip}` names unknown asset `{id}`"))
+                    })?
                     .media
                     .fps
             };
@@ -1353,9 +1621,7 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
         }
 
         ClipCmd::Move { clip, at, to } => {
-            let (ti, ci) = f
-                .locate_clip(clip)
-                .ok_or_else(|| no_clip(clip, &known))?;
+            let (ti, ci) = f.locate_clip(clip).ok_or_else(|| no_clip(clip, &known))?;
             if let Some(dest) = to {
                 if f.track(dest).is_none() {
                     return Err(CliError::Usage(format!("no track `{dest}`")));
@@ -1385,7 +1651,9 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
         }
 
         ClipCmd::Intent { clip, text } => {
-            f.clip_mut(clip).ok_or_else(|| no_clip(clip, &known))?.intent = Some(text.clone());
+            f.clip_mut(clip)
+                .ok_or_else(|| no_clip(clip, &known))?
+                .intent = Some(text.clone());
             project::save(&f, path)?;
             out.done(format!("intent recorded on `{clip}`"));
         }
@@ -1394,7 +1662,13 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
             if *speed <= 0.0 {
                 return Err(CliError::usage("speed must be greater than zero"));
             }
-            f.clip_mut(clip).ok_or_else(|| no_clip(clip, &known))?.speed = *speed;
+            let target = f.clip_mut(clip).ok_or_else(|| no_clip(clip, &known))?;
+            // Setting a constant rate replaces an animated one rather than
+            // sitting beside it. The validator rejects a clip carrying both,
+            // so leaving a stale curve here would turn a legal command into a
+            // validation failure the user cannot see the cause of.
+            target.speed = *speed;
+            target.speed_curve = None;
             project::save(&f, path)?;
             out.done(format!("`{clip}` now plays at {speed}x"));
         }
@@ -1413,7 +1687,9 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
                     )));
                 }
             };
-            f.clip_mut(&tr.clip).ok_or_else(|| no_clip(&tr.clip, &known))?.transition_in = Some(kind.clone());
+            f.clip_mut(&tr.clip)
+                .ok_or_else(|| no_clip(&tr.clip, &known))?
+                .transition_in = Some(kind.clone());
             project::save(&f, path)?;
             out.ok(
                 format!("`{}` now enters with a {frames}-frame transition", tr.clip),
@@ -1456,15 +1732,17 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
                     out_secs: value.as_deref().and_then(|v| v.parse().ok()),
                 },
                 "scale" => {
-                    let v = value.as_deref().ok_or_else(|| {
-                        CliError::usage("scale needs --value WxH")
-                    })?;
+                    let v = value
+                        .as_deref()
+                        .ok_or_else(|| CliError::usage("scale needs --value WxH"))?;
                     let (w, h) = v.split_once(['x', 'X']).ok_or_else(|| {
                         CliError::usage("scale needs --value WxH, e.g. 1080x1920")
                     })?;
                     Filter::Scale {
-                        w: w.parse().map_err(|_| CliError::usage("scale width must be a number"))?,
-                        h: h.parse().map_err(|_| CliError::usage("scale height must be a number"))?,
+                        w: w.parse()
+                            .map_err(|_| CliError::usage("scale width must be a number"))?,
+                        h: h.parse()
+                            .map_err(|_| CliError::usage("scale height must be a number"))?,
                     }
                 }
                 other => {
@@ -1474,9 +1752,15 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
                     )));
                 }
             };
-            f.clip_mut(clip).ok_or_else(|| no_clip(clip, &known))?.filters.push(flt.clone());
+            f.clip_mut(clip)
+                .ok_or_else(|| no_clip(clip, &known))?
+                .filters
+                .push(flt.clone());
             project::save(&f, path)?;
-            out.ok(format!("added {flt:?} to `{clip}`"), json!({"ok": true, "clip": clip, "filter": flt}));
+            out.ok(
+                format!("added {flt:?} to `{clip}`"),
+                json!({"ok": true, "clip": clip, "filter": flt}),
+            );
         }
 
         ClipCmd::Remove { clip } => {
@@ -1490,7 +1774,10 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
 }
 
 fn all_clips(f: &film_ir::Film) -> Vec<String> {
-    f.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id.clone())).collect()
+    f.tracks
+        .iter()
+        .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
+        .collect()
 }
 
 /// The "no such clip" error, rendered from a pre-collected id list.
@@ -1564,12 +1851,14 @@ pub fn caption(a: &CaptionCmd, path: &Path, out: &Out) -> Result<(), CliError> {
                 .collect();
             out.ok(
                 list.iter()
-                    .map(|v| format!(
-                        "{:<8} {} {}",
-                        v["id"].as_str().unwrap_or(""),
-                        v["at_timecode"].as_str().unwrap_or(""),
-                        v["text"].as_str().unwrap_or("")
-                    ))
+                    .map(|v| {
+                        format!(
+                            "{:<8} {} {}",
+                            v["id"].as_str().unwrap_or(""),
+                            v["at_timecode"].as_str().unwrap_or(""),
+                            v["text"].as_str().unwrap_or("")
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
                 list,
@@ -1627,7 +1916,9 @@ pub fn caption(a: &CaptionCmd, path: &Path, out: &Out) -> Result<(), CliError> {
                 position,
             };
 
-            let id = c.id.clone().unwrap_or_else(|| project::next_id(&all_clips(&f), "t", |s| s));
+            let id =
+                c.id.clone()
+                    .unwrap_or_else(|| project::next_id(&all_clips(&f), "t", |s| s));
             let tr = f.track_mut(&c.track).unwrap();
             tr.clips.push(Clip {
                 id: id.clone(),
@@ -1636,9 +1927,13 @@ pub fn caption(a: &CaptionCmd, path: &Path, out: &Out) -> Result<(), CliError> {
                 src_out: dur,
                 at,
                 speed: 1.0,
+                speed_curve: None,
                 transition_in: None,
                 filters: vec![],
-                caption: Some(CaptionBody { text: c.text.clone(), style: Some(style) }),
+                caption: Some(CaptionBody {
+                    text: c.text.clone(),
+                    style: Some(style),
+                }),
                 intent: None,
                 evidence: None,
             });
@@ -1685,15 +1980,28 @@ pub fn audio(a: &AudioCmd, path: &Path, out: &Out) -> Result<(), CliError> {
             ),
             &f.audio,
         ),
-        AudioCmd::Set { lufs, true_peak, range } => {
-            if let Some(v) = lufs { f.audio.integrated_lufs = *v; }
-            if let Some(v) = true_peak { f.audio.true_peak_db = *v; }
-            if let Some(v) = range { f.audio.loudness_range = *v; }
+        AudioCmd::Set {
+            lufs,
+            true_peak,
+            range,
+        } => {
+            if let Some(v) = lufs {
+                f.audio.integrated_lufs = *v;
+            }
+            if let Some(v) = true_peak {
+                f.audio.true_peak_db = *v;
+            }
+            if let Some(v) = range {
+                f.audio.loudness_range = *v;
+            }
             project::save(&f, path)?;
-            out.ok(format!(
-                "loudness target is now {:.1} LUFS / {:.1} dBTP",
-                f.audio.integrated_lufs, f.audio.true_peak_db
-            ), &f.audio);
+            out.ok(
+                format!(
+                    "loudness target is now {:.1} LUFS / {:.1} dBTP",
+                    f.audio.integrated_lufs, f.audio.true_peak_db
+                ),
+                &f.audio,
+            );
         }
     }
     Ok(())
@@ -1775,9 +2083,7 @@ pub struct SilenceArgs {
 
 pub fn look(a: &LookCmd, path: &Path, root: &Path, out: &Out) -> Result<(), CliError> {
     let f = project::load(path)?;
-    let asset_of = |id: &str| -> CliError {
-        CliError::Usage(format!("no asset `{id}`"))
-    };
+    let asset_of = |id: &str| -> CliError { CliError::Usage(format!("no asset `{id}`")) };
     let sheet_opts = |count: usize, cols: usize, cell_width: u32, no_label: bool| SheetOptions {
         count,
         cols,
@@ -1846,7 +2152,13 @@ pub fn look(a: &LookCmd, path: &Path, root: &Path, out: &Out) -> Result<(), CliE
                 .out
                 .clone()
                 .unwrap_or_else(|| project::workdir(root).join(format!("frame-{}.png", fr.id)));
-            let p = film_media::grab_frame(&root.join(&asset.path), &dest, at, asset.media.fps, fr.width)?;
+            let p = film_media::grab_frame(
+                &root.join(&asset.path),
+                &dest,
+                at,
+                asset.media.fps,
+                fr.width,
+            )?;
             out.ok(
                 format!("frame at {} -> {}", at.timecode(asset.media.fps), p.display()),
                 json!({"ok": true, "out": p.display().to_string(), "at": at.0, "timecode": at.timecode(asset.media.fps)}),
@@ -1870,16 +2182,16 @@ pub fn look(a: &LookCmd, path: &Path, root: &Path, out: &Out) -> Result<(), CliE
                 s.count,
                 &sheet_opts(s.count, s.cols, s.cell_width, false),
             )?;
-            out.ok(format!("filmstrip -> {}", info.out.display()), info.to_json());
+            out.ok(
+                format!("filmstrip -> {}", info.out.display()),
+                info.to_json(),
+            );
         }
 
         LookCmd::Silence(s) => {
             let asset = f.asset(&s.id).ok_or_else(|| asset_of(&s.id))?;
-            let spans = film_media::detect_silence(
-                &root.join(&asset.path),
-                s.noise_db,
-                s.min_duration,
-            )?;
+            let spans =
+                film_media::detect_silence(&root.join(&asset.path), s.noise_db, s.min_duration)?;
             let list: Vec<_> = spans
                 .iter()
                 .map(|sp| {
@@ -1893,7 +2205,11 @@ pub fn look(a: &LookCmd, path: &Path, root: &Path, out: &Out) -> Result<(), CliE
                 })
                 .collect();
             out.ok(
-                format!("{} silent stretch(es) of {}s or longer", spans.len(), s.min_duration),
+                format!(
+                    "{} silent stretch(es) of {}s or longer",
+                    spans.len(),
+                    s.min_duration
+                ),
                 json!({"spans": list, "noise_db": s.noise_db, "min_duration": s.min_duration}),
             );
         }
@@ -1971,9 +2287,17 @@ pub fn gate(a: &GateArgs, path: &Path, out: &Out) -> Result<(), CliError> {
                 .join(", ")
         ))
     })?;
-    let mut opts = GateOptions { profile: *profile, strict_captions: a.strict, ..Default::default() };
+    let mut opts = GateOptions {
+        profile: *profile,
+        strict_captions: a.strict,
+        ..Default::default()
+    };
     if let Some(only) = &a.only {
-        let list: Vec<String> = only.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let list: Vec<String> = only
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         let known = film_gate::all_gates();
         for g in &list {
             if !known.iter().any(|k| k.eq_ignore_ascii_case(g)) {
@@ -2024,9 +2348,9 @@ pub fn doctor(out: &Out) -> Result<(), CliError> {
         Ok(list) => {
             let mut verdict: std::collections::BTreeMap<String, bool> = Default::default();
             let probe = |name: &String, verdict: &mut std::collections::BTreeMap<String, bool>| {
-                *verdict.entry(name.clone()).or_insert_with(|| {
-                    film_media::encoder_works(name).unwrap_or(false)
-                })
+                *verdict
+                    .entry(name.clone())
+                    .or_insert_with(|| film_media::encoder_works(name).unwrap_or(false))
             };
 
             for want in ["h264_nvenc", "h264_qsv", "h264_amf", "libx264"] {
@@ -2049,8 +2373,14 @@ pub fn doctor(out: &Out) -> Result<(), CliError> {
             for p in peers.iter().take(10) {
                 probe(p, &mut verdict);
             }
-            let working: Vec<&String> = peers.iter().filter(|p| verdict.get(*p) == Some(&true)).collect();
-            let broken: Vec<&String> = peers.iter().filter(|p| verdict.get(*p) == Some(&false)).collect();
+            let working: Vec<&String> = peers
+                .iter()
+                .filter(|p| verdict.get(*p) == Some(&true))
+                .collect();
+            let broken: Vec<&String> = peers
+                .iter()
+                .filter(|p| verdict.get(*p) == Some(&false))
+                .collect();
             checks.push(json!({
                 "check": "h264_encoders",
                 "ok": !working.is_empty(),
@@ -2098,7 +2428,11 @@ pub fn doctor(out: &Out) -> Result<(), CliError> {
                     .unwrap_or_default();
                 let mut line = format!(
                     "{} {:<16} {}",
-                    if c["ok"] == json!(true) { "ok  " } else { "FAIL" },
+                    if c["ok"] == json!(true) {
+                        "ok  "
+                    } else {
+                        "FAIL"
+                    },
                     c["check"].as_str().unwrap_or(""),
                     detail
                 );
@@ -2116,7 +2450,9 @@ pub fn doctor(out: &Out) -> Result<(), CliError> {
     // A non-usable *optional* encoder is reported but does not fail the check;
     // a missing tool does.
     if hard_fail {
-        return Err(CliError::external("required tools are missing; see `film-lang doctor --json`"));
+        return Err(CliError::external(
+            "required tools are missing; see `film-lang doctor --json`",
+        ));
     }
     Ok(())
 }

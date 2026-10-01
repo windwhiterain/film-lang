@@ -34,7 +34,12 @@ pub struct Finding {
 }
 
 impl Finding {
-    pub fn new(gate: &str, severity: Severity, message: impl Into<String>, fix: impl Into<String>) -> Self {
+    pub fn new(
+        gate: &str,
+        severity: Severity,
+        message: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
         Self {
             gate: gate.into(),
             severity,
@@ -109,10 +114,17 @@ impl Default for GateOptions {
 }
 
 pub fn all_gates() -> Vec<String> {
-    ["cut_pop", "black_frame", "freeze_frame", "caption_safe", "av_drift", "loudness"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
+    [
+        "cut_pop",
+        "black_frame",
+        "freeze_frame",
+        "caption_safe",
+        "av_drift",
+        "loudness",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 impl GateOptions {
@@ -201,11 +213,7 @@ pub fn read_pcm(
 /// Half-width of the window analysed around a cut, in seconds.
 const POP_WINDOW: f64 = 0.02;
 
-pub fn cut_pop_gate(
-    film: &Film,
-    output: &std::path::Path,
-    opts: &GateOptions,
-) -> Vec<Finding> {
+pub fn cut_pop_gate(film: &Film, output: &std::path::Path, opts: &GateOptions) -> Vec<Finding> {
     let mut out = Vec::new();
     let fps = film.meta.fps;
     let cuts = film_media::cut_points(film);
@@ -228,7 +236,9 @@ pub fn cut_pop_gate(
                 continue;
             }
         };
-        let Some(m) = analyse_pcm(&samples) else { continue };
+        let Some(m) = analyse_pcm(&samples) else {
+            continue;
+        };
 
         if m.ratio >= opts.pop_warn {
             let sev = if m.ratio >= opts.pop_error {
@@ -338,8 +348,8 @@ pub fn safe_area_breach(box_: &CaptionBox, profile: &Profile, w: u32, h: u32) ->
     let right_limit = wf * (1.0 - s.right);
 
     let breaches = [
-        top_limit - box_.top,        // box too high
-        box_.bottom - bottom_limit,  // box too low
+        top_limit - box_.top,       // box too high
+        box_.bottom - bottom_limit, // box too low
         left_limit - box_.left,
         box_.right - right_limit,
     ];
@@ -371,13 +381,7 @@ pub fn caption_gate(film: &Film, opts: &GateOptions) -> Vec<Finding> {
                 format!(
                     "caption sits {:.0}px outside the `{}` safe area (box {:.0}..{:.0} of {}, \
                      {} line(s) at {:.0}px)",
-                    breach,
-                    opts.profile.name,
-                    b.top,
-                    b.bottom,
-                    h,
-                    b.lines,
-                    b.font_size
+                    breach, opts.profile.name, b.top, b.bottom, h, b.lines, b.font_size
                 ),
                 format!(
                     "Shorten the caption, lower the font size, or switch to profile `master`. \
@@ -414,7 +418,11 @@ pub fn loudness_gate(
     if delta <= opts.loudness_tolerance_lu {
         return Ok(Vec::new());
     }
-    let sev = if delta > 3.0 { Severity::Error } else { Severity::Warning };
+    let sev = if delta > 3.0 {
+        Severity::Error
+    } else {
+        Severity::Warning
+    };
     Ok(vec![
         Finding::new(
             "loudness",
@@ -437,8 +445,14 @@ pub fn av_drift_gate(
     output: &std::path::Path,
 ) -> Result<Vec<Finding>, film_media::MediaError> {
     let durations = film_media::stream_durations(output)?;
-    let v = durations.iter().find(|(k, _)| k == "video").map(|(_, d)| *d);
-    let a = durations.iter().find(|(k, _)| k == "audio").map(|(_, d)| *d);
+    let v = durations
+        .iter()
+        .find(|(k, _)| k == "video")
+        .map(|(_, d)| *d);
+    let a = durations
+        .iter()
+        .find(|(k, _)| k == "audio")
+        .map(|(_, d)| *d);
     let (Some(v), Some(a)) = (v, a) else {
         return Ok(Vec::new()); // a single-stream output has nothing to drift from
     };
@@ -450,7 +464,11 @@ pub fn av_drift_gate(
     Ok(vec![
         Finding::new(
             "av_drift",
-            if drift_frames > 3.0 { Severity::Error } else { Severity::Warning },
+            if drift_frames > 3.0 {
+                Severity::Error
+            } else {
+                Severity::Warning
+            },
             format!(
                 "audio and video differ by {drift_frames:.0} frame(s) \
                  (video {v:.3}s, audio {a:.3}s)"
@@ -473,7 +491,9 @@ pub fn is_active_video_track(film: &Film, track_id: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn samples(v: &[i16]) -> Vec<i16> { v.to_vec() }
+    fn samples(v: &[i16]) -> Vec<i16> {
+        v.to_vec()
+    }
 
     #[test]
     fn a_clean_join_has_no_jump() {
@@ -522,7 +542,14 @@ mod tests {
 
     #[test]
     fn safe_area_breach_is_zero_for_a_box_inside() {
-        let b = CaptionBox { top: 700.0, bottom: 780.0, left: 500.0, right: 1420.0, lines: 1, font_size: 64.0 };
+        let b = CaptionBox {
+            top: 700.0,
+            bottom: 780.0,
+            left: 500.0,
+            right: 1420.0,
+            lines: 1,
+            font_size: 64.0,
+        };
         let p = Profile::default();
         assert_eq!(safe_area_breach(&b, &p, 1920, 1080), 0.0);
     }
@@ -530,7 +557,14 @@ mod tests {
     #[test]
     fn safe_area_breach_is_positive_for_a_box_overhanging() {
         let p = *profile_by_name_for_test("tiktok");
-        let b = CaptionBox { top: 100.0, bottom: 200.0, left: 0.0, right: 1080.0, lines: 1, font_size: 64.0 };
+        let b = CaptionBox {
+            top: 100.0,
+            bottom: 200.0,
+            left: 0.0,
+            right: 1080.0,
+            lines: 1,
+            font_size: 64.0,
+        };
         assert!(safe_area_breach(&b, &p, 1080, 1920) > 0.0);
     }
 

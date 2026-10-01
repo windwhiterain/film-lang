@@ -34,8 +34,12 @@ pub enum CliError {
 impl CliError {
     /// Shorthand so call sites read as `usage("...")` rather than
     /// `CliError::Usage("...".to_string())`.
-    pub fn usage(m: impl Into<String>) -> Self { Self::Usage(m.into()) }
-    pub fn external(m: impl Into<String>) -> Self { Self::External(m.into()) }
+    pub fn usage(m: impl Into<String>) -> Self {
+        Self::Usage(m.into())
+    }
+    pub fn external(m: impl Into<String>) -> Self {
+        Self::External(m.into())
+    }
 
     /// Which stage already produced the full report, e.g. `"run:gate"`.
     ///
@@ -97,7 +101,9 @@ impl From<film_render::RenderError> for CliError {
 }
 
 impl From<film_media::MediaError> for CliError {
-    fn from(e: film_media::MediaError) -> CliError { CliError::External(e.to_string()) }
+    fn from(e: film_media::MediaError) -> CliError {
+        CliError::External(e.to_string())
+    }
 }
 
 impl From<std::io::Error> for CliError {
@@ -107,7 +113,9 @@ impl From<std::io::Error> for CliError {
 }
 
 impl From<serde_json::Error> for CliError {
-    fn from(e: serde_json::Error) -> CliError { CliError::Usage(format!("json: {e}")) }
+    fn from(e: serde_json::Error) -> CliError {
+        CliError::Usage(format!("json: {e}"))
+    }
 }
 
 /// One successful command result, in whichever shape the caller asked for.
@@ -116,7 +124,9 @@ pub struct Out {
 }
 
 impl Out {
-    pub fn new(json: bool) -> Self { Self { json } }
+    pub fn new(json: bool) -> Self {
+        Self { json }
+    }
 
     /// Success. `human` is what a person reads; `machine` is what an agent does.
     pub fn ok<T: Serialize>(&self, human: impl std::fmt::Display, machine: T) {

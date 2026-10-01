@@ -31,7 +31,10 @@ impl Fps {
             return Err(FpsError::ZeroDenominator);
         }
         let g = gcd(num as u64, den as u64) as u32;
-        Ok(Self { num: num / g, den: den / g })
+        Ok(Self {
+            num: num / g,
+            den: den / g,
+        })
     }
 
     /// The rate that NTSC rates round to when a human types a decimal.
@@ -106,7 +109,9 @@ impl std::str::FromStr for Fps {
         if let Ok(n) = s.parse::<u32>() {
             return Self::new(n, 1);
         }
-        let x: f64 = s.parse().map_err(|_| FpsError::BadRational(s.to_string()))?;
+        let x: f64 = s
+            .parse()
+            .map_err(|_| FpsError::BadRational(s.to_string()))?;
         Self::from_decimal_f64(x)
     }
 }
@@ -141,7 +146,9 @@ impl<'de> Deserialize<'de> for Fps {
 }
 
 impl JsonSchema for Fps {
-    fn schema_name() -> String { "Fps".to_string() }
+    fn schema_name() -> String {
+        "Fps".to_string()
+    }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         // schemars has no object-literal schema macro, but `Schema` is an
@@ -184,9 +191,13 @@ pub enum FpsError {
 pub struct Frame(pub i64);
 
 impl Frame {
-    pub fn zero() -> Self { Self(0) }
+    pub fn zero() -> Self {
+        Self(0)
+    }
 
-    pub fn is_negative(self) -> bool { self.0 < 0 }
+    pub fn is_negative(self) -> bool {
+        self.0 < 0
+    }
 
     pub fn checked_add(self, rhs: Self) -> Option<Self> {
         self.0.checked_add(rhs.0).map(Self)
@@ -196,7 +207,9 @@ impl Frame {
         Self(self.0.saturating_add(rhs.0))
     }
 
-    pub fn min(self, rhs: Self) -> Self { Self(self.0.min(rhs.0)) }
+    pub fn min(self, rhs: Self) -> Self {
+        Self(self.0.min(rhs.0))
+    }
 
     /// `HH:MM:SS:FF`, with a leading `-` for negative frames.
     ///
@@ -228,7 +241,9 @@ impl fmt::Debug for Frame {
 }
 
 impl JsonSchema for Frame {
-    fn schema_name() -> String { "Frame".to_string() }
+    fn schema_name() -> String {
+        "Frame".to_string()
+    }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         serde_json::from_value(serde_json::json!({
@@ -276,10 +291,7 @@ pub fn parse_time(raw: &str, fps: Fps) -> Result<Frame, TimeParseError> {
             return Err(TimeParseError::BadTimecode(s.to_string()));
         }
         if ff >= fps.tc_rate() as i64 {
-            return Err(TimeParseError::FrameOutOfRate {
-                frame: ff,
-                fps,
-            });
+            return Err(TimeParseError::FrameOutOfRate { frame: ff, fps });
         }
         let total = ((hh * 3600 + mm * 60 + ss) * fps.tc_rate() as i64) + ff;
         return Ok(Frame(sign * total));
@@ -329,26 +341,58 @@ fn gcd(a: u64, b: u64) -> u64 {
 mod tests {
     use super::*;
 
-    fn fps(s: &str) -> Fps { s.parse().unwrap() }
+    fn fps(s: &str) -> Fps {
+        s.parse().unwrap()
+    }
 
     #[test]
     fn parses_exact_rates() {
         assert_eq!(fps("24"), Fps { num: 24, den: 1 });
         assert_eq!(fps("30"), Fps { num: 30, den: 1 });
-        assert_eq!(fps("24000/1001"), Fps { num: 24000, den: 1001 });
+        assert_eq!(
+            fps("24000/1001"),
+            Fps {
+                num: 24000,
+                den: 1001
+            }
+        );
     }
 
     #[test]
     fn snaps_ntsc_decimals() {
-        assert_eq!(fps("23.976"), Fps { num: 24000, den: 1001 });
-        assert_eq!(fps("29.97"), Fps { num: 30000, den: 1001 });
-        assert_eq!(fps("59.94"), Fps { num: 60000, den: 1001 });
+        assert_eq!(
+            fps("23.976"),
+            Fps {
+                num: 24000,
+                den: 1001
+            }
+        );
+        assert_eq!(
+            fps("29.97"),
+            Fps {
+                num: 30000,
+                den: 1001
+            }
+        );
+        assert_eq!(
+            fps("59.94"),
+            Fps {
+                num: 60000,
+                den: 1001
+            }
+        );
     }
 
     #[test]
     fn rejects_bogus_rates() {
-        assert!(matches!("23.9".parse::<Fps>(), Err(FpsError::Unsupported(_))));
-        assert!(matches!("24.5".parse::<Fps>(), Err(FpsError::Unsupported(_))));
+        assert!(matches!(
+            "23.9".parse::<Fps>(),
+            Err(FpsError::Unsupported(_))
+        ));
+        assert!(matches!(
+            "24.5".parse::<Fps>(),
+            Err(FpsError::Unsupported(_))
+        ));
         assert!("0/0".parse::<Fps>().is_err());
     }
 
@@ -382,7 +426,10 @@ mod tests {
         let one_frame_secs = r.frames_to_seconds(1);
         let hour_frames = r.seconds_to_frames(3600.0);
         let err = (r.frames_to_seconds(hour_frames) - 3600.0).abs();
-        assert!(err < one_frame_secs, "error {err}s exceeds one frame ({one_frame_secs}s)");
+        assert!(
+            err < one_frame_secs,
+            "error {err}s exceeds one frame ({one_frame_secs}s)"
+        );
     }
 
     #[test]
@@ -405,7 +452,11 @@ mod tests {
         for r in [fps("24"), fps("25"), fps("24000/1001"), fps("30000/1001")] {
             for f in [0, 1, 47, 1000, 86_400, 123_456] {
                 let tc = Frame(f).timecode(r);
-                assert_eq!(parse_time(&tc, r).unwrap(), Frame(f), "f={f} rate={r} tc={tc}");
+                assert_eq!(
+                    parse_time(&tc, r).unwrap(),
+                    Frame(f),
+                    "f={f} rate={r} tc={tc}"
+                );
             }
         }
     }

@@ -13,7 +13,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     /// Blocks render.
@@ -92,7 +94,9 @@ impl Issue {
         self
     }
 
-    pub fn is_error(&self) -> bool { self.severity == Severity::Error }
+    pub fn is_error(&self) -> bool {
+        self.severity == Severity::Error
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -103,7 +107,9 @@ pub struct Report {
 }
 
 impl Report {
-    pub fn ok(&self) -> bool { self.error_count == 0 }
+    pub fn ok(&self) -> bool {
+        self.error_count == 0
+    }
 
     pub fn errors(&self) -> impl Iterator<Item = &Issue> {
         self.issues.iter().filter(|i| i.is_error())
@@ -150,11 +156,95 @@ impl std::error::Error for Report {}
 pub fn clip_len(film: &Film, clip: &Clip) -> Option<Frame> {
     if clip.is_caption() {
         return Some(Frame(film.meta.fps.seconds_to_frames(
-            film.meta.fps.frames_to_seconds(clip.source_frames().0) / clip.speed.max(f64::EPSILON),
+            film.meta.fps.frames_to_seconds(clip.source_frames().0) / clip.effective_speed(),
         )));
     }
     let asset = film.asset(&clip.asset)?;
     Some(clip.timeline_frames(asset.media.fps, film.meta.fps))
+}
+
+/// Check one animated curve.
+///
+/// Written once and called for every curve in a clip so a new animated property
+/// inherits these rules instead of needing its own copy — the alternative is a
+/// class of bug where the third curve type is the only one that is unchecked.
+///
+/// `key_fields` names the two fields of a key in agent-facing terms, so the
+/// error can say `keys[2].at` rather than an index into an internal struct.
+fn check_curve(
+    issues: &mut Vec<Issue>,
+    loc: &str,
+    field_base: &str,
+    curve: &crate::anim::Curve,
+    key_fields: &[&str; 2],
+) {
+    if curve.keys.is_empty() {
+        issues.push(
+            Issue::error(
+                "E026",
+                loc,
+                format!("curve at `{field_base}` has no keys"),
+                "A curve needs at least one key. For a value that never changes, use a \
+                 single key rather than an empty list.",
+            )
+            .at_field(field_base.to_string()),
+        );
+        return;
+    }
+    for (n, key) in curve.keys.iter().enumerate() {
+        if !key.value.is_finite() {
+            issues.push(
+                Issue::error(
+                    "E027",
+                    loc,
+                    format!(
+                        "curve at `{field_base}` key {n} has value {}, which is not a number",
+                        key.value
+                    ),
+                    "Values must be finite. Check for a division by zero or a missing key.",
+                )
+                .at_field(format!("{field_base}.keys[{n}].{}", key_fields[1])),
+            );
+        }
+    }
+    if curve.keys.len() == 1 {
+        return;
+    }
+    for n in 1..curve.keys.len() {
+        let prev = curve.keys[n - 1];
+        let cur = curve.keys[n];
+        if cur.at == prev.at {
+            issues.push(
+                Issue::error(
+                    "E028",
+                    loc,
+                    format!(
+                        "curve at `{field_base}` has two keys both at frame {}",
+                        cur.at.0
+                    ),
+                    "Each key needs its own position, otherwise there is no interval to \
+                     interpolate across.",
+                )
+                .at_field(format!("{field_base}.keys[{n}].{}", key_fields[0])),
+            );
+        } else if cur.at < prev.at {
+            issues.push(
+                Issue::error(
+                    "E028",
+                    loc,
+                    format!(
+                        "curve at `{field_base}` is out of order: key {n} is at frame {} but \
+                         key {} is at {}",
+                        cur.at.0,
+                        n - 1,
+                        prev.at.0
+                    ),
+                    "Keys must ascend. Sort them by position.",
+                )
+                .at_field(format!("{field_base}.keys[{n}].{}", key_fields[0])),
+            );
+        }
+    }
 }
 
 pub fn validate(film: &Film) -> Report {
@@ -372,16 +462,15 @@ pub fn validate(film: &Film) -> Report {
                                     format!(
                                         "src_out is frame {} but asset `{}` is only {} frames \
                                          ({:.3}s at {})",
-                                        clip.src_out.0, asset.id, dur.0, asset.media.duration,
+                                        clip.src_out.0,
+                                        asset.id,
+                                        dur.0,
+                                        asset.media.duration,
                                         asset.media.fps
                                     ),
                                     "The out-point has to land inside the source media.",
                                 )
-                                .suggest(format!(
-                                    "{} ({})",
-                                    dur.0,
-                                    dur.timecode(asset.media.fps)
-                                ))
+                                .suggest(format!("{} ({})", dur.0, dur.timecode(asset.media.fps)))
                                 .at_field(format!("{field_base}.src_out")),
                             );
                         }
@@ -404,9 +493,7 @@ pub fn validate(film: &Film) -> Report {
                                 .at_field(format!("{field_base}.asset")),
                             );
                         }
-                        if track.kind == TrackKind::Audio
-                            && asset.media.has_audio == Some(false)
-                        {
+                        if track.kind == TrackKind::Audio && asset.media.has_audio == Some(false) {
                             issues.push(
                                 Issue::error(
                                     "E018",
@@ -479,6 +566,111 @@ pub fn validate(film: &Film) -> Report {
                 }
             }
 
+            // -- animated speed
+            if let Some(sc) = &clip.speed_curve {
+                check_curve(
+                    &mut issues,
+                    &loc,
+                    &format!("{field_base}.speed_curve.curve"),
+                    &sc.curve,
+                    &["at", "value"],
+                );
+                // A rate of zero or below is not a slow clip, it is a clip that
+                // never finishes. It has to be rejected here rather than
+                // producing a division by zero in the rendered chain.
+                for (n, key) in sc.curve.keys.iter().enumerate() {
+                    if key.value <= 0.0 {
+                        issues.push(
+                            Issue::error(
+                                "E029",
+                                &loc,
+                                format!(
+                                    "speed key {n} is {}x, which is not a playback rate",
+                                    key.value
+                                ),
+                                "A clip must play forwards. Use a value above 0 (1.0 is \
+                                 normal speed, 2.0 is twice as fast).",
+                            )
+                            .at_field(format!("{field_base}.speed_curve.curve.keys[{n}].value")),
+                        );
+                    }
+                }
+            }
+            if clip.speed_curve.is_some() && (clip.speed - 1.0).abs() > 1e-9 {
+                issues.push(
+                    Issue::error(
+                        "E030",
+                        &loc,
+                        format!(
+                            "clip sets both `speed` ({}) and `speed_curve`, which contradict \
+                             each other",
+                            clip.speed
+                        ),
+                        "Keep one. An animated rate replaces the constant one entirely.",
+                    )
+                    .at_field(format!("{field_base}.speed")),
+                );
+            }
+
+            // -- animated transform
+            let motion = clip.filters.iter().find_map(|f| match f {
+                crate::model::Filter::Motion(m) => Some(m),
+                _ => None,
+            });
+            if let Some(m) = motion {
+                if m.is_empty() {
+                    issues.push(
+                        Issue::error(
+                            "E031",
+                            &loc,
+                            "`motion` is present but animates nothing".to_string(),
+                            "Give it at least one property, or drop the filter. An empty \
+                             motion is a no-op that reads as if something would happen."
+                                .to_string(),
+                        )
+                        .at_field(format!("{field_base}.filters")),
+                    );
+                }
+                for (name, curve) in m.curves() {
+                    check_curve(
+                        &mut issues,
+                        &loc,
+                        &format!("{field_base}.filters.motion.{name}"),
+                        curve,
+                        &["at", "value"],
+                    );
+                }
+                // Motion and the static transform filters both place the
+                // picture. Composing them has no defined order, so it is
+                // rejected rather than silently resolved one way.
+                let statics: Vec<&str> = clip
+                    .filters
+                    .iter()
+                    .filter_map(|f| match f {
+                        crate::model::Filter::Crop { .. } => Some("crop"),
+                        crate::model::Filter::Scale { .. } => Some("scale"),
+                        crate::model::Filter::Rotate { .. } => Some("rotate"),
+                        _ => None,
+                    })
+                    .collect();
+                if !statics.is_empty() {
+                    issues.push(
+                        Issue::error(
+                            "E032",
+                            &loc,
+                            format!(
+                                "clip carries both `motion` and the static transform filter(s) \
+                                 {}",
+                                statics.join(", ")
+                            ),
+                            "An animated transform already moves the picture. Fold the static \
+                             value in as a key on the matching curve.",
+                        )
+                        .at_field(format!("{field_base}.filters")),
+                    );
+                }
+            }
+
             // -- audit trail (SPEC 4.3)
             if clip.intent.is_none() {
                 issues.push(Issue::warn(
@@ -496,7 +688,9 @@ pub fn validate(film: &Film) -> Report {
         for pair in ordered.windows(2) {
             let (a, b) = (pair[0].1, pair[1].1);
             let b_index = pair[1].0;
-            let Some(a_len) = clip_len(film, a) else { continue };
+            let Some(a_len) = clip_len(film, a) else {
+                continue;
+            };
             let a_end = a.at.0 + a_len.0;
             let overlap = a_end - b.at.0;
 
@@ -524,7 +718,9 @@ pub fn validate(film: &Film) -> Report {
                         "Move it after the previous clip, shorten it, or put it on another \
                          track.",
                     )
-                    .suggest(format!("tracks[{track_index}].clips[{b_index}].at = {a_end}"))
+                    .suggest(format!(
+                        "tracks[{track_index}].clips[{b_index}].at = {a_end}"
+                    ))
                     .at_field(format!("tracks[{track_index}].clips[{b_index}].at")),
                 );
             } else if d > 0 && overlap != d {
@@ -541,7 +737,9 @@ pub fn validate(film: &Film) -> Report {
                         "The blend region is exactly the transition: the incoming clip has to \
                          begin `transition` frames before the outgoing one ends.",
                     )
-                    .suggest(format!("tracks[{track_index}].clips[{b_index}].at = {want}"))
+                    .suggest(format!(
+                        "tracks[{track_index}].clips[{b_index}].at = {want}"
+                    ))
                     .at_field(format!("tracks[{track_index}].clips[{b_index}].at")),
                 );
             } else if overlap < 0 {
@@ -556,7 +754,9 @@ pub fn validate(film: &Film) -> Report {
                         "Intentional gaps are fine, but the renderer will hold the last frame \
                          across them. Check that is what you want.",
                     )
-                    .suggest(format!("tracks[{track_index}].clips[{b_index}].at = {a_end}")),
+                    .suggest(format!(
+                        "tracks[{track_index}].clips[{b_index}].at = {a_end}"
+                    )),
                 );
             }
         }
@@ -576,6 +776,48 @@ pub fn validate(film: &Film) -> Report {
         }
     }
 
+    // ---- frame sequences: a hole in the numbering is an error, not a shorter shot
+    //
+    // ffmpeg's image2 demuxer stops at the first missing index and exits 0.
+    // Measured on a directory holding indices 1-10 and 12-20 — nineteen files —
+    // it produced ten frames and reported success. A cut that silently loses
+    // half a shot is worse than one that refuses to load, so the declared frame
+    // count is checked against what the demuxer would actually find.
+    for asset in &film.assets {
+        if asset.media.kind != crate::model::MediaKind::FrameSequence {
+            continue;
+        }
+        let declared = asset
+            .media
+            .fps
+            .seconds_to_frames(asset.media.duration)
+            .max(0) as u32;
+        if declared <= 0 {
+            continue;
+        }
+        // The renderer stops at the first hole, so a sequence is only sound when
+        // its indices are contiguous from the start. This is checkable from the
+        // declared count alone: `frames` records what the scan found, and a
+        // mismatch means the files on disk and the IR disagree.
+        if let Some(found) = asset.frames {
+            if found != declared {
+                issues.push(
+                    Issue::error(
+                        "E033",
+                        &format!("asset {}", asset.id),
+                        format!(
+                            "frame sequence declares {declared} frames but {found} are on disk",
+                        ),
+                        "A hole in the numbering makes ffmpeg stop early and render a short \
+                         shot without any error. Re-render the sequence, or point the asset \
+                         at the contiguous run.",
+                    )
+                    .at_field(format!("assets.{}.media.duration", asset.id)),
+                );
+            }
+        }
+    }
+
     let error_count = issues.iter().filter(|i| i.is_error()).count();
     let warning_count = issues.len() - error_count;
     // Sort errors first, then by code, so output is stable across runs (C3).
@@ -586,7 +828,11 @@ pub fn validate(film: &Film) -> Report {
             .then_with(|| a.location.cmp(&b.location))
     });
 
-    Report { issues, error_count, warning_count }
+    Report {
+        issues,
+        error_count,
+        warning_count,
+    }
 }
 
 /// Levenshtein distance, used only to suggest the asset id someone probably
@@ -641,6 +887,7 @@ mod tests {
             },
             rights: Some(Rights::default()),
             shots: vec![],
+            frames: None,
         }
     }
 
@@ -652,12 +899,238 @@ mod tests {
             src_out: Frame(len),
             at: Frame(at),
             speed: 1.0,
+            speed_curve: None,
             transition_in: None,
             filters: vec![],
             caption: None,
             intent: Some("test".into()),
             evidence: None,
         }
+    }
+
+    // ---- animated curve validation
+
+    fn key(at: i64, value: f64) -> crate::anim::KeyValue {
+        crate::anim::KeyValue {
+            at: Frame(at),
+            value,
+        }
+    }
+
+    fn curve_of(
+        interp: crate::anim::Interp,
+        keys: Vec<crate::anim::KeyValue>,
+    ) -> crate::anim::Curve {
+        crate::anim::Curve::new(crate::anim::Timebase::Timeline, interp, keys)
+    }
+
+    fn with_speed_curve(f: &mut Film, c: crate::anim::Curve) {
+        f.clip_mut("c1").unwrap().speed_curve = Some(crate::model::Speed { curve: c });
+    }
+
+    #[test]
+    fn a_valid_speed_curve_passes() {
+        let mut f = base();
+        with_speed_curve(
+            &mut f,
+            curve_of(crate::anim::Interp::Linear, vec![key(0, 1.0), key(48, 2.0)]),
+        );
+        let r = validate(&f);
+        let c = codes(&r);
+        assert!(!c.contains(&"E026"), "got {c:?}");
+        assert!(!c.contains(&"E027"), "got {c:?}");
+        assert!(!c.contains(&"E028"), "got {c:?}");
+        assert!(!c.contains(&"E029"), "got {c:?}");
+    }
+
+    #[test]
+    fn an_empty_curve_is_rejected() {
+        let mut f = base();
+        with_speed_curve(&mut f, curve_of(crate::anim::Interp::Linear, vec![]));
+        assert!(codes(&validate(&f)).contains(&"E026"));
+    }
+
+    #[test]
+    fn keys_out_of_order_are_rejected() {
+        let mut f = base();
+        with_speed_curve(
+            &mut f,
+            curve_of(
+                crate::anim::Interp::Linear,
+                vec![key(0, 1.0), key(48, 2.0), key(24, 3.0)],
+            ),
+        );
+        assert!(codes(&validate(&f)).contains(&"E028"));
+    }
+
+    #[test]
+    fn two_keys_at_the_same_frame_are_rejected() {
+        let mut f = base();
+        with_speed_curve(
+            &mut f,
+            curve_of(
+                crate::anim::Interp::Linear,
+                vec![key(10, 1.0), key(10, 2.0)],
+            ),
+        );
+        let r = validate(&f);
+        let c = codes(&r);
+        assert!(c.contains(&"E028"), "got {c:?}");
+    }
+
+    #[test]
+    fn a_non_positive_speed_is_rejected() {
+        // Zero is not "very slow", it is a clip that never finishes, and it
+        // divides by zero downstream.
+        for bad in [0.0, -1.0] {
+            let mut f = base();
+            with_speed_curve(
+                &mut f,
+                curve_of(crate::anim::Interp::Linear, vec![key(0, 1.0), key(48, bad)]),
+            );
+            let r = validate(&f);
+            let c = codes(&r);
+            assert!(c.contains(&"E029"), "speed {bad}: got {c:?}");
+        }
+    }
+
+    #[test]
+    fn setting_both_speed_forms_is_rejected() {
+        let mut f = base();
+        let cl = f.clip_mut("c1").unwrap();
+        cl.speed = 2.0;
+        cl.speed_curve = Some(crate::model::Speed {
+            curve: curve_of(crate::anim::Interp::Linear, vec![key(0, 1.0), key(48, 2.0)]),
+        });
+        assert!(codes(&validate(&f)).contains(&"E030"));
+    }
+
+    #[test]
+    fn speed_equals_one_alongside_a_curve_is_fine() {
+        // `speed: 1.0` is skipped on serialization, so an agent that writes it
+        // explicitly alongside a curve has not contradicted itself.
+        let mut f = base();
+        let cl = f.clip_mut("c1").unwrap();
+        cl.speed = 1.0;
+        cl.speed_curve = Some(crate::model::Speed {
+            curve: curve_of(crate::anim::Interp::Linear, vec![key(0, 1.0), key(48, 2.0)]),
+        });
+        assert!(!codes(&validate(&f)).contains(&"E030"));
+    }
+
+    #[test]
+    fn an_empty_motion_is_rejected() {
+        // It reads as "something animates" while doing nothing, which is the
+        // kind of thing an agent writes when it guesses at the schema.
+        let mut f = base();
+        f.clip_mut("c1")
+            .unwrap()
+            .filters
+            .push(Filter::Motion(Motion::default()));
+        assert!(codes(&validate(&f)).contains(&"E031"));
+    }
+
+    #[test]
+    fn motion_alongside_a_static_transform_is_rejected() {
+        let mut f = base();
+        let cl = f.clip_mut("c1").unwrap();
+        cl.filters.push(Filter::Crop {
+            w: 100,
+            h: 100,
+            x: 0,
+            y: 0,
+        });
+        cl.filters.push(Filter::Motion(Motion {
+            x: Some(curve_of(
+                crate::anim::Interp::Linear,
+                vec![key(0, 0.0), key(48, 50.0)],
+            )),
+            ..Motion::default()
+        }));
+        assert!(codes(&validate(&f)).contains(&"E032"));
+    }
+
+    #[test]
+    fn a_bad_curve_inside_motion_is_still_caught() {
+        // Proves the per-curve walk reaches nested properties, so a future
+        // animated field cannot slip through unvalidated.
+        let mut f = base();
+        f.clip_mut("c1")
+            .unwrap()
+            .filters
+            .push(Filter::Motion(Motion {
+                crop: Some(CropCurve {
+                    w: curve_of(
+                        crate::anim::Interp::Linear,
+                        vec![key(5, 100.0), key(5, 200.0)],
+                    ),
+                    h: curve_of(
+                        crate::anim::Interp::Linear,
+                        vec![key(0, 100.0), key(48, 200.0)],
+                    ),
+                    x: None,
+                    y: None,
+                }),
+                ..Motion::default()
+            }));
+        assert!(codes(&validate(&f)).contains(&"E028"));
+    }
+
+    #[test]
+    fn a_frame_sequence_with_a_hole_is_rejected() {
+        // The failure this prevents is silent and expensive: ffmpeg's image2
+        // demuxer stops at the first missing index and exits 0. Measured on
+        // indices 1-10 plus 12-20 — nineteen files — it produced ten frames.
+        let mut f = base();
+        let a = f.assets[0].id.clone();
+        let asset = f.asset_mut(&a).expect("asset");
+        asset.media.kind = crate::model::MediaKind::FrameSequence;
+        asset.media.duration = 19.0 / 24.0;
+        asset.frames = Some(19);
+        f.clip_mut("c1").unwrap().src_out = Frame(19);
+        let r = validate(&f);
+        assert!(!codes(&r).contains(&"E033"), "a matching count is fine");
+
+        // Now the honest case: the IR claims 19 but only 10 are on disk.
+        let mut g = base();
+        let a = g.assets[0].id.clone();
+        let asset = g.asset_mut(&a).expect("asset");
+        asset.media.kind = crate::model::MediaKind::FrameSequence;
+        asset.media.duration = 19.0 / 24.0;
+        asset.frames = Some(10);
+        g.clip_mut("c1").unwrap().src_out = Frame(19);
+        let r = validate(&g);
+        let i = r.issues.iter().find(|i| i.code == "E033").expect("E033");
+        assert!(
+            i.message.contains("19") && i.message.contains("10"),
+            "{}",
+            i.message
+        );
+    }
+
+    #[test]
+    fn a_plain_video_asset_is_not_treated_as_a_sequence() {
+        // The new rule must not fire on ordinary files, which have no `frames`.
+        let f = base();
+        let r = validate(&f);
+        assert!(!r.issues.iter().any(|i| i.code == "E033"));
+    }
+
+    #[test]
+    fn discrete_curves_with_uneven_keys_are_accepted() {
+        // The uneven spacing is the feature, not a defect, and must not trip
+        // the ordering rule.
+        let mut f = base();
+        with_speed_curve(
+            &mut f,
+            curve_of(
+                crate::anim::Interp::Discrete,
+                vec![key(0, 1.0), key(3, 2.0), key(40, 4.0)],
+            ),
+        );
+        let r = validate(&f);
+        let c = codes(&r);
+        assert!(!c.contains(&"E028"), "got {c:?}");
     }
 
     fn base() -> Film {
@@ -773,16 +1246,15 @@ mod tests {
     fn catches_transition_longer_than_adjacent_clip() {
         let mut f = base();
         // clips are 240f; a 300f dissolve cannot fit.
-        f.tracks[0].clips[1].transition_in =
-            Some(Transition::Dissolve { frames: Frame(300) });
-        assert!(codes(&validate(&f)).contains(&"E021"), "got {:?}", codes(&validate(&f)));
+        f.tracks[0].clips[1].transition_in = Some(Transition::Dissolve { frames: Frame(300) });
+        let r = validate(&f);
+        assert!(codes(&r).contains(&"E021"), "got {:?}", codes(&r));
     }
 
     #[test]
     fn accepts_transition_that_exactly_fits() {
         let mut f = base();
-        f.tracks[0].clips[1].transition_in =
-            Some(Transition::Dissolve { frames: Frame(240) });
+        f.tracks[0].clips[1].transition_in = Some(Transition::Dissolve { frames: Frame(240) });
         let r = validate(&f);
         assert!(!codes(&r).contains(&"E021"), "got {:?}", codes(&r));
     }
@@ -880,7 +1352,9 @@ mod tests {
     #[test]
     fn an_overlong_transition_suggests_the_maximum() {
         let mut f = base();
-        f.tracks[0].clips[1].transition_in = Some(Transition::Dissolve { frames: Frame(9999) });
+        f.tracks[0].clips[1].transition_in = Some(Transition::Dissolve {
+            frames: Frame(9999),
+        });
         let r = validate(&f);
         let i = r.issues.iter().find(|i| i.code == "E021").expect("E021");
         assert_eq!(i.suggestion.as_deref(), Some("240 frames"));

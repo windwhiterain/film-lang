@@ -51,7 +51,6 @@ enum Cmd {
 
     // ---- the primary loop: author a file, check it, run it.
     // Everything else is a convenience around these three.
-
     /// Emit a minimal, already-valid IR to fill in. Probing a source file
     /// makes the result pass `check` before a single field is edited.
     Skeleton(cmd::SkeletonArgs),

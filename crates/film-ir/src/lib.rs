@@ -11,14 +11,17 @@
 //! * **Self-describing.** [`schema`] emits a JSON Schema an agent can read
 //!   before it writes anything.
 
+pub mod anim;
 pub mod model;
 pub mod schema;
 pub mod time;
 pub mod validate;
 
+pub use anim::{Curve, Interp, KeyValue, Timebase};
 pub use model::{
-    Asset, AudioTarget, CaptionBody, CaptionPosition, CaptionStyle, Clip, Film, Filter, MediaInfo,
-    MediaKind, Meta, Output, Rights, Shot, Track, TrackKind, Transition, SCHEMA_VERSION,
+    Asset, AudioTarget, CaptionBody, CaptionPosition, CaptionStyle, Clip, CropCurve, Film, Filter,
+    MediaInfo, MediaKind, Meta, Motion, Output, Rights, SCHEMA_VERSION, Shot, Speed, Track,
+    TrackKind, Transition,
 };
-pub use time::{Frame, Fps, FpsError, TimeParseError, parse_time};
+pub use time::{Fps, FpsError, Frame, TimeParseError, parse_time};
 pub use validate::{Issue, Report, Severity, clip_len, validate};

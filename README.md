@@ -23,6 +23,8 @@ film-lang 只做 L1.5 层：**剪辑执行内核 + 确定性质量门**。
 4. **质量门用可计算指标。** 不依赖 LLM 主观判断，因此可写测试、可进 CI。
 5. **零 key 可跑。** 本地 ffmpeg 就够。语义层由 agent 自己提供。
 6. **CLI 只运行 IR。** 命令面收敛成三条主动词，新语法一律进 IR，不进 CLI。
+7. **工具报成功不等于活干对了。** image2 遇编号空洞静默截断、模式写错静默产出 0 帧、
+   `sendcmd` 偏移无规律 —— 这些**退出码都是 0**。凡是不能被证伪的，film-lang 自己拦下来。
 
 ## 安装
 
@@ -71,6 +73,34 @@ film-lang run reel.film --plan-only          # 只看将要执行的 FFmpeg 参�
 ```
 
 每条命令都支持 `--json`，stdout 机器可读。
+
+## 动画与帧序列
+
+```bash
+# 帧序列：目录和 printf 模式都收，写进 IR 的宽度以磁盘为准
+film-lang asset add render/ --id plates --sequence --fps 24
+film-lang asset add render/frame_%05d.png --id plates --sequence --fps 24   # 等价
+```
+
+`path` 存的是**模式**（`render/frame_%05d.png`），不是目录 —— 一份 IR 就完整描述了素材。
+
+```jsonc
+{
+  "id": "c1", "asset": "a1", "src_in": 0, "src_out": 48, "at": 0,
+  "speed_curve": { "curve": { "timebase": "timeline", "interp": "linear",
+                              "keys": [{ "frame": 0, "value": 1.0 },
+                                       { "frame": 48, "value": 2.0 }] } },
+  "filters": [{ "motion": { "crop": { "w": { "curve": { "interp": "discrete",
+                                                         "keys": [ /* 可非均匀 */ ] } } } } }]
+}
+```
+
+- **两种坐标系**：`timeline`（片子时间线帧号）/ `source_frame`（素材内帧位置，随 `src_in` 走）
+- **三种插值**：`linear` / `b_spline`（Cox-de Boor，永不越出控制点凸包）/ `discrete`（阶梯，时间点可非均匀）
+- **变速动画**：`speed_curve` 与 `speed` 互斥（`E030`）
+
+曲线在 **Rust 侧求值**再降级成整数帧的分段 `trim`，不是编译成 ffmpeg 表达式 —— 实测 ffmpeg 表达式嵌套上限
+98 层、平铺节点约 110 个，240 帧的离散序列根本装不下。详见 `.agents/SPEC.md` 4.5。
 
 ## 三条主动词
 
@@ -152,13 +182,14 @@ crates/
 cargo test
 ```
 
-123 个测试。设计原则：每个曾经出过的 bug 都要有一个回归测试钉住它
+223 个测试。设计原则：每个曾经出过的 bug 都要有一个回归测试钉住它
 （NTSC 时码基数、`speed: 1.0` JSON 往返归零、转场重叠语义、`-encoders` 列偏移、
-编码器质量参数串族、`blackdetect` 像素阈值误入比例槽）。
+编码器质量参数串族、`blackdetect` 像素阈值误入比例槽、`Clip.speed` 声明但未生效、
+`setpts` 必须早于 `fps`、B 样条塌成阶梯、帧序列模式丢前缀、不补零序列被窄化成固定宽度）。
 
 ## 设计文档
 
-`.agents/SPEC.md` 是唯一事实来源：不可动摇约束 C1–C9、质量门判据、验收标准与实测状态。
+`.agents/SPEC.md` 是唯一事实来源：不可动摇约束 C1–C11、质量门判据、动画与帧序列规格、验收标准与实测状态。
 `AGENTS.md` 记录 agent 协作约定。
 
 ## License

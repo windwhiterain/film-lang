@@ -15,10 +15,7 @@ use std::collections::BTreeSet;
 /// goes to stderr. Reading the wrong stream yields an empty list, which then
 /// looks like "this machine has no encoders" — a confidently wrong answer.
 pub fn available_encoders() -> Result<Vec<String>, MediaError> {
-    let args = vec![
-        "-hide_banner".to_string(),
-        "-encoders".to_string(),
-    ];
+    let args = vec!["-hide_banner".to_string(), "-encoders".to_string()];
     let out = exec::run("ffmpeg", &args)?;
     let parsed = parse_encoders(&out.stdout);
     if parsed.is_empty() {
@@ -191,11 +188,7 @@ pub fn encoder_works_with(name: &str, extra: &[String]) -> Result<bool, MediaErr
         name.to_string(),
     ];
     args.extend_from_slice(extra);
-    args.extend([
-        "-f".to_string(),
-        "null".to_string(),
-        "-".to_string(),
-    ]);
+    args.extend(["-f".to_string(), "null".to_string(), "-".to_string()]);
     match exec::run("ffmpeg", &args) {
         Ok(_) => Ok(true),
         Err(_) => Ok(false),
@@ -223,7 +216,10 @@ Encoders:
         let e = parse_encoders(SAMPLE);
         assert!(e.contains(&"h264_nvenc".to_string()));
         assert!(e.contains(&"libx264".to_string()));
-        assert!(!e.contains(&"aac".to_string()), "audio is not a video encoder");
+        assert!(
+            !e.contains(&"aac".to_string()),
+            "audio is not a video encoder"
+        );
     }
 
     #[test]
@@ -247,7 +243,10 @@ Encoders:
     #[test]
     fn with_no_same_vendor_option_it_falls_back_to_the_same_codec() {
         let available = vec!["libx264".into(), "libx265".into()];
-        assert_eq!(substitute_for("h264_nvenc", &available), Some("libx264".into()));
+        assert_eq!(
+            substitute_for("h264_nvenc", &available),
+            Some("libx264".into())
+        );
     }
 
     #[test]
@@ -272,8 +271,14 @@ Encoders:
     #[test]
     fn software_and_hardware_encoders_of_one_codec_are_interchangeable() {
         let available = vec!["libx265".into(), "h264_nvenc".into()];
-        assert_eq!(substitute_for("h264_amf", &available), Some("h264_nvenc".into()));
-        assert_eq!(substitute_for("hevc_qsv", &available), Some("libx265".into()));
+        assert_eq!(
+            substitute_for("h264_amf", &available),
+            Some("h264_nvenc".into())
+        );
+        assert_eq!(
+            substitute_for("hevc_qsv", &available),
+            Some("libx265".into())
+        );
     }
 
     /// The bug this whole function exists to prevent: telling someone to switch
@@ -302,7 +307,10 @@ Encoders:
     #[test]
     fn candidates_ranked_by_how_much_the_caller_gives_up() {
         let listed = vec![
-            "libx265".into(), "h264_qsv".into(), "hevc_nvenc".into(), "libx264".into(),
+            "libx265".into(),
+            "h264_qsv".into(),
+            "hevc_nvenc".into(),
+            "libx264".into(),
         ];
         assert_eq!(
             substitute_candidates("h264_nvenc", &listed),
@@ -324,8 +332,16 @@ Encoders:
     /// name that fixes a machine with no working GPU is missing from the screen.
     #[test]
     fn the_suggestion_list_includes_software_encoders() {
-        let listed = vec!["h264_nvenc".into(), "h264_qsv".into(), "libx264".into(), "libx265".into()];
-        assert_eq!(same_codec_peers("h264_nvenc", &listed), vec!["h264_qsv", "libx264"]);
+        let listed = vec![
+            "h264_nvenc".into(),
+            "h264_qsv".into(),
+            "libx264".into(),
+            "libx265".into(),
+        ];
+        assert_eq!(
+            same_codec_peers("h264_nvenc", &listed),
+            vec!["h264_qsv", "libx264"]
+        );
     }
 
     #[test]
@@ -353,7 +369,11 @@ Encoders:
         assert!(e.contains(&"h264_nvenc".to_string()));
         assert!(e.contains(&"libx264".to_string()));
         assert!(!e.contains(&"aac".to_string()));
-        assert_eq!(e.len(), 3, "legend and separator lines must not be read as encoders: {e:?}");
+        assert_eq!(
+            e.len(),
+            3,
+            "legend and separator lines must not be read as encoders: {e:?}"
+        );
     }
 
     /// The legend row ` V..... = Video` carries a `V` flag just like a real

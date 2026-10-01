@@ -5,8 +5,10 @@
 //! bytes, which is what makes the gates in `film-gate` meaningful and the
 //! edits in `film-ir` reviewable.
 
+pub mod animate;
 pub mod captions;
 pub mod graph;
+pub mod sequence_input;
 
 use film_ir::validate::Report;
 use std::path::PathBuf;
@@ -38,6 +40,18 @@ pub enum RenderError {
     #[error("ffmpeg reported success but wrote no usable output at {0}")]
     SilentNoOutput(PathBuf),
 
+    /// A frame sequence on disk does not match what the IR says it is.
+    ///
+    /// A separate variant because the failure is never reported by ffmpeg: the
+    /// image2 demuxer either matches nothing and yields an empty render, or
+    /// stops at the first missing index and yields a short one. Both exit 0.
+    #[error("frame sequence `{asset}`: {problem}\n  pattern: {pattern}")]
+    SequenceProblem {
+        asset: String,
+        pattern: String,
+        problem: String,
+    },
+
     #[error(transparent)]
     Media(#[from] film_media::MediaError),
 
@@ -45,4 +59,5 @@ pub enum RenderError {
     Io(#[from] std::io::Error),
 }
 
+pub use animate::{Lowered, Span, is_exact_in_span, localize, lower_curve, union_spans};
 pub use graph::{RenderPlan, Segment, escape_filter_path, plan, render};

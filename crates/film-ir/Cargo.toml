@@ -1,0 +1,19 @@
+[package]
+name = "film-ir"
+description = "The film-lang intermediate representation: frame-exact, statically validatable, agent-writable."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "film_ir"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+schemars = { workspace = true }

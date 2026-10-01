@@ -1,0 +1,21 @@
+[package]
+name = "film-render"
+description = "Compiles a Film IR into a deterministic FFmpeg invocation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "film_render"
+path = "src/lib.rs"
+
+[dependencies]
+film-ir = { workspace = true }
+film-media = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }

@@ -1,0 +1,21 @@
+[package]
+name = "film-gate"
+description = "Deterministic quality gates: cut pops, black and freeze frames, caption safe areas, A/V drift, loudness."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "film_gate"
+path = "src/lib.rs"
+
+[dependencies]
+film-ir = { workspace = true }
+film-media = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }

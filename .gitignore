@@ -1,5 +1,6 @@
 /target
 /out
+/.worktrees
 **/*.rs.bk
 *.film.tmp
 .DS_Store

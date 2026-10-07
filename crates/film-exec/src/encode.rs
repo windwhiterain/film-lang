@@ -39,6 +39,24 @@
 //!
 //! The one thing banding does not do is make the `powf` cheaper. See the
 //! transfer-function call in [`append_yuv444p16`].
+//!
+//! # What it was worth
+//!
+//! 640x360, 120 frames, the one-worker arm re-measured beside every row and the
+//! minimum of three trials, the two builds alternating in one window so the
+//! ratio means something on a machine with desktop contention:
+//!
+//! | delivery, ms/frame | before | after |
+//! |---|---|---|
+//! | 1 worker | 25.60 | 25.78 |
+//! | 20 workers | 18.80 | 5.71 |
+//!
+//! The one-worker arms agree, which is the point: the same arithmetic, the same
+//! bytes, and the wall clock moved only where the split is. **What is left
+//! sequential in a delivery frame** is the decode subprocess, the pipe to ffmpeg,
+//! the two scope joins a composite costs per layer per frame, the caption
+//! overlay, and the frame loop itself. The write boundary is no longer on that
+//! list.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

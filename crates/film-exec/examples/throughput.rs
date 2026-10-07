@@ -642,9 +642,11 @@ fn threads_sweep(dir: &Path, trials: u64) {
     }
     println!("{}", "-".repeat(64));
     println!("'not parallelised' is the fraction of the one-worker frame still there at the");
-    println!("end: the decode subprocess, the encoder's write boundary, and the frame loop");
-    println!("itself. It is why no row reaches 100% efficiency and why adding workers past");
-    println!("the point where the composite is a small share of a frame buys nothing.");
+    println!("end: the decode subprocess, and the frame loop itself. This table is the pull");
+    println!("loop, which never encodes, so the write boundary is not in it -- the delivery");
+    println!("arms below are where that shows up. It is why no row reaches 100% efficiency");
+    println!("and why adding workers past the point where the composite is a small share of");
+    println!("a frame buys nothing.");
 
     // Delivery end to end, the two arms only, because that is the number a caller
     // waits on and it is the one the composite's share of it is smallest in. The

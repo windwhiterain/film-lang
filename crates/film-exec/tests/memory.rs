@@ -22,7 +22,7 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use film_exec::{DecodeConfig, Plan, Renderer, Scale, View, Working};
+use film_exec::{DecodeConfig, Plan, Renderer, Scale, Threads, View, Working};
 use film_ir::{Frame, TrackKind};
 use support::{clip, film_one_asset, fps, scratch, track};
 
@@ -188,7 +188,18 @@ fn memory_child_renders_one_film() {
 
     let plan = plan_for(&source, frames);
     let view = View::scaled(CANVAS, Scale::FULL, Working::Linear);
-    let mut renderer = Renderer::new(plan, &root, view, DecodeConfig::default());
+    // One worker, on purpose. This test measures the pull loop's memory contract
+    // — peak against film length — and a compositor worker is a slice of the
+    // frame rather than a frame of its own, which is a different claim with its
+    // own test in `threads.rs` (`peak_working_set_does_not_grow_with_the_worker_
+    // count`). Pinning the count here keeps this test measuring the thing its
+    // thresholds were written against, and keeps its high-water mark readable:
+    // this file's two parents run concurrently by default, so a child that
+    // spawned twenty workers put forty compositor threads on the machine alongside
+    // two ffmpeg subprocesses, and the operating system's high-water mark for
+    // the starved child read several hundred megabytes of someone else's memory.
+    let mut renderer =
+        Renderer::new(plan, &root, view, DecodeConfig::default()).with_threads(Threads::one());
     let mut rendered = 0u64;
     for frame in renderer
         .frames(Frame(0)..Frame(frames as i64))

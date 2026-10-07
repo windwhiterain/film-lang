@@ -134,33 +134,65 @@ impl RawFrame {
     /// A shift, not a divide: the top 8 bits are what an 8-bit `yuv444p`
     /// consumer would have read, and the shift is exact.
     pub fn y_at(&self, index: usize) -> u8 {
-        (self.y[index] >> 8) as u8
+        at8(self.y[index])
     }
 
     pub fn u_at(&self, index: usize) -> u8 {
-        (self.u[index] >> 8) as u8
+        at8(self.u[index])
     }
 
     pub fn v_at(&self, index: usize) -> u8 {
-        (self.v[index] >> 8) as u8
+        at8(self.v[index])
     }
 }
 
-/// Convert a decoded frame into working-space RGB.
+/// A 16-bit code as the 8-bit code an 8-bit consumer would have read.
 ///
-/// The one place a decoded sample becomes a colour. Three steps, all already
-/// pinned by `crate::colour`: divide out the range, apply the matrix, cross
-/// the working-space boundary. Nothing clamps — `Rgb` documents that an
-/// out-of-gamut value is real, and saturation belongs to the write boundary.
+/// **One definition, two callers.** The accessors above and the banded read
+/// boundary below both narrow a code, and a copy of `>> 8` in the second place
+/// would be a second answer to "what does the top half of this sample mean".
+fn at8(code: u16) -> u8 {
+    (code >> 8) as u8
+}
+
+/// Convert a decoded frame into working-space RGB.
 pub fn to_working(frame: &RawFrame, colour: SourceColour, working: Working, out: &mut [f32]) {
+    to_working_planes(
+        &frame.y,
+        &frame.u,
+        &frame.v,
+        colour,
+        working,
+        out,
+        frame.pixels(),
+    );
+}
+
+/// The read boundary, for `pixels` samples of three planes into interleaved RGB.
+///
+/// Both sides are the same band: the three plane slices are the band's samples
+/// and `out` is the band's interleaved triples, so the index into one is the
+/// index into the others. A whole frame is the same call with `pixels` set to all
+/// of them, which is why there is one implementation rather than a whole-frame
+/// one beside a banded one — and why a composited frame cannot depend on how many
+/// workers produced it.
+pub fn to_working_planes(
+    y: &[u16],
+    u: &[u16],
+    v: &[u16],
+    colour: SourceColour,
+    working: Working,
+    out: &mut [f32],
+    pixels: usize,
+) {
     let matrix = colour.matrix();
     let range = colour.range();
     let working = working.as_colour();
-    for i in 0..frame.pixels() {
+    for i in 0..pixels {
         let Rgb { r, g, b } = matrix.yuv_to_rgb(Yuv {
-            y: range.decode_luma(frame.y_at(i)),
-            cb: range.decode_chroma(frame.u_at(i)),
-            cr: range.decode_chroma(frame.v_at(i)),
+            y: range.decode_luma(at8(y[i])),
+            cb: range.decode_chroma(at8(u[i])),
+            cr: range.decode_chroma(at8(v[i])),
         });
         out[i * 3] = working.decode(r);
         out[i * 3 + 1] = working.decode(g);

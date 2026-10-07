@@ -116,9 +116,17 @@ fn a_plan_round_trips_through_json() {
 }
 
 #[test]
-fn a_dissolve_is_an_error_rather_than_a_quiet_hard_cut() {
-    let mut c: Clip = clip("c2", "a", 24, 48, 24);
-    c.transition_in = Some(Transition::Dissolve { frames: Frame(12) });
+fn a_dissolve_compiles_and_a_wipe_is_still_refused() {
+    // Phase 2 rendered hard cuts only and refused a dissolve, because a transition
+    // silently degraded to a cut is the defect this project exists to stop. Phase 3
+    // implements dissolve, so the refusal moves to the transitions that are still
+    // unimplemented — and only to those.
+    //
+    // The overlap is what makes it legitimate: a 12-frame dissolve means clip `c1`
+    // and `c2` share 12 frames, so `c2` starts at 12 rather than 24. 24 + 12 = 36
+    // frames, not 48 (SPEC C8).
+    let mut c2: Clip = clip("c2", "a", 24, 48, 12);
+    c2.transition_in = Some(Transition::Dissolve { frames: Frame(12) });
     let film = film_one_asset(
         "dissolve",
         fps24(),
@@ -129,29 +137,71 @@ fn a_dissolve_is_an_error_rather_than_a_quiet_hard_cut() {
         vec![track(
             "V1",
             TrackKind::Video,
-            vec![clip("c1", "a", 0, 24, 0), c],
+            vec![clip("c1", "a", 0, 24, 0), c2],
+        )],
+    );
+    let plan = Plan::compile(&film).expect("a dissolve with the overlap to match it");
+    assert_eq!(
+        plan.total_frames(),
+        Frame(36),
+        "24 + 24 - 12: the transition consumes its overlap once"
+    );
+    let joins = plan.joins();
+    assert_eq!(joins.len(), 1);
+    assert_eq!(joins[0].kind, film_exec::JoinKind::Dissolve);
+    assert_eq!(joins[0].at, Frame(12));
+    assert_eq!(joins[0].frames, Frame(12));
+
+    // And the one the SPEC keeps naming: `wipe` is in the schema so an agent can
+    // propose it, and is refused rather than rendered as a cut.
+    let mut c2: Clip = clip("c2", "a", 24, 48, 12);
+    c2.transition_in = Some(Transition::Wipe { frames: Frame(12) });
+    let film = film_one_asset(
+        "wipe",
+        fps24(),
+        64,
+        64,
+        "src.mkv",
+        fps24(),
+        vec![track(
+            "V1",
+            TrackKind::Video,
+            vec![clip("c1", "a", 0, 24, 0), c2],
         )],
     );
     let error = match Plan::compile(&film) {
-        Ok(_) => panic!("a dissolve must not silently become a hard cut"),
+        Ok(_) => panic!("a wipe must not silently become a hard cut"),
         Err(e) => e,
     };
     assert!(
-        matches!(error, ExecError::Unimplemented { .. }),
-        "{error:?}"
+        matches!(error, ExecError::InvalidJoin { .. }),
+        "E019 is reported by the validator and its text is passed through: {error:?}"
     );
     let text = error.to_string();
-    assert!(text.contains("transition"), "{text}");
-    assert!(
-        text.contains("Phase 3"),
-        "the error says who owns it: {text}"
-    );
+    assert!(text.contains("E019"), "{text}");
 }
 
+/// A clip filter is **resolved**, not dropped — and a filter that is still
+/// unimplemented is still an error.
+///
+/// The invariant is the same one this test always carried: the IR asks for
+/// something, and the compositor must either do it or say it cannot. What changed
+/// is which side of the line the picture filters are on. They used to be refused
+/// here, and the refusal was the only thing standing between `Motion.x` and a
+/// silent no-op: a filter that is *accepted* and then never read looks exactly
+/// like a filter that works. So the test now follows the filter all the way into
+/// the plan, and keeps the refusal for the one filter family that is genuinely
+/// not implemented yet.
 #[test]
-fn a_clip_filter_is_an_error_rather_than_a_dropped_chain() {
+fn a_clip_filter_is_resolved_into_the_plan_rather_than_dropped() {
     let mut c = clip("c1", "a", 0, 24, 0);
     c.filters.push(film_ir::Filter::Rotate { degrees: 90.0 });
+    c.filters.push(film_ir::Filter::ColorAdjust {
+        brightness: Some(0.25),
+        contrast: None,
+        saturation: None,
+        gamma: None,
+    });
     let film = film_one_asset(
         "filter",
         fps24(),
@@ -161,11 +211,48 @@ fn a_clip_filter_is_an_error_rather_than_a_dropped_chain() {
         fps24(),
         vec![track("V1", TrackKind::Video, vec![c])],
     );
+    let plan = Plan::compile(&film).expect("a filter this phase implements");
+    let layer = &plan.layers[0];
+
+    let transform = layer
+        .geometry
+        .clone()
+        .at(Frame(0), (64, 64), film_exec::Scale::FULL);
+    assert_eq!(transform.rotate, 90.0, "the rotation reached the transform");
+    assert!(
+        !layer.geometry.is_animated(),
+        "a static filter is a constant track, not a moving one"
+    );
+    let setting = layer.grade.clone().at(Frame(0));
+    assert!(
+        (setting.brightness - 0.25).abs() < 1e-6,
+        "and the grade reached it"
+    );
+    assert_eq!(
+        setting.contrast, 1.0,
+        "an unset parameter is its neutral value"
+    );
+
+    // The refusal is still there for what is genuinely not implemented, and it
+    // names the filter rather than the category.
+    let mut audio = clip("c2", "a", 24, 48, 24);
+    audio
+        .filters
+        .push(film_ir::Filter::Volume { gain_db: -6.0 });
+    let film = film_one_asset(
+        "audio-filter",
+        fps24(),
+        64,
+        64,
+        "src.mkv",
+        fps24(),
+        vec![track("V1", TrackKind::Video, vec![audio])],
+    );
     let error = match Plan::compile(&film) {
         Ok(_) => panic!("a filter must not be silently ignored"),
         Err(e) => e,
     };
-    assert!(error.to_string().contains("Phase 4"), "{error}");
+    assert!(error.to_string().contains("audio"), "{error}");
 }
 
 #[test]

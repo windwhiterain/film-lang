@@ -30,8 +30,11 @@ use std::path::{Path, PathBuf};
 
 use film_ir::Frame;
 
+use crate::blend;
 use crate::decode::{DecodeConfig, Decoder};
 use crate::encode::{EncodeSpec, Encoder};
+use crate::geom::{Placed, TransformTrack};
+use crate::grade::Grade;
 use crate::ledger::{FrameLedger, SourceTracker};
 use crate::plan::Plan;
 use crate::schedule::Active;
@@ -103,6 +106,7 @@ impl Renderer {
     /// subprocesses rather than leaving them decoding a film nobody is watching.
     pub fn frames(&mut self, range: Range<Frame>) -> Result<Frames<'_>, ExecError> {
         let ledger = FrameLedger::new(&self.plan, range)?;
+        let placed = Placed::new((self.view.width, self.view.height));
         Ok(Frames {
             renderer: self,
             ledger,
@@ -110,6 +114,9 @@ impl Renderer {
             decoders: HashMap::new(),
             trackers: HashMap::new(),
             scratch: Vec::new(),
+            placed,
+            geometry: HashMap::new(),
+            grades: HashMap::new(),
             index: 0,
             done: false,
         })
@@ -135,6 +142,17 @@ pub struct Frames<'a> {
     trackers: HashMap<usize, SourceTracker>,
     /// One layer's working-space RGB, reused every frame.
     scratch: Vec<f32>,
+    /// One layer's resampled picture, reused every frame. Bounded by the live
+    /// layer count, like everything else here: a second layer allocates a second
+    /// `Placed`, and a dead one releases it.
+    placed: Placed,
+    /// Per live layer, the interval cursors into its geometry curves. A cursor and
+    /// not a value, because a clip's curves are asked for once per frame and a
+    /// curve scanned per frame is `O(frames * keys)` (SPEC §6). Bounded by the
+    /// live layer count and released with the layer.
+    geometry: HashMap<usize, TransformTrack>,
+    /// Per live layer, the same for its grade.
+    grades: HashMap<usize, Grade>,
     index: u64,
     done: bool,
 }
@@ -199,6 +217,18 @@ impl Frames<'_> {
             let source = tracker.advance(timing, local)?;
 
             let layer = &self.renderer.plan.layers[layer_index];
+            // How much of this layer, here. Outside a join it is the layer's own
+            // opacity, which is the hard cut; inside one it is the join's decision,
+            // taken from the join stored on the layer, so the two sides of a
+            // transition cannot be read as two different opinions about it.
+            let paint = blend::paint_at(layer, timeline);
+            if paint.is_nothing() {
+                // A side of a fade that is not shown. Decoding it would cost a
+                // subprocess's worth of work for a picture no frame can see, and
+                // the source tracker has already advanced past it, which is the
+                // only state that had to survive.
+                continue;
+            }
             let decoder = match self.decoders.entry(layer_index) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
@@ -220,7 +250,51 @@ impl Frames<'_> {
             self.scratch.clear();
             self.scratch.resize(canvas.pixels() * 3, 0.0);
             crate::decode::to_working(frame, layer.colour, working, &mut self.scratch);
-            crate::decode::paint(&mut canvas, &self.scratch);
+
+            // Geometry, then grading, then compositing. The order is stated once
+            // and in [`crate::geom`] and [`crate::grade`]; what belongs here is only
+            // the arithmetic of it. Resampling first means a non-linear grade sees
+            // an average of light rather than an average of an already-graded
+            // signal, and the two orders differ exactly where a picture is being
+            // resampled, which is where a grade is easiest to get wrong quietly.
+            let transform = self
+                .geometry
+                .entry(layer_index)
+                .or_insert_with(|| layer.geometry.clone())
+                .at(local, (width, height), self.renderer.view.scale);
+            let drawn = transform.draw(&mut self.placed, &self.scratch, (width, height));
+
+            let setting = self
+                .grades
+                .entry(layer_index)
+                .or_insert_with(|| layer.grade.clone())
+                .at(local);
+            setting.apply_covered(&mut self.placed.rgb, &self.placed.covered);
+
+            // Compositing is `blend`'s arithmetic, called once over the whole
+            // canvas when the layer covers all of it and once per covered row when
+            // it does not. The runs are geometry's answer and the arithmetic is
+            // blend's, so a rotation's vacated corner is left showing the layer
+            // beneath under *every* blend mode rather than being flattened to the
+            // layer's own value first — which for a multiply or a screen would be a
+            // visible darkening or lightening of a pixel this layer never touched.
+            if drawn.covered == 0 {
+                continue;
+            }
+            if self.placed.is_fully_covered() {
+                blend::paint_into(&mut canvas.rgb, &self.placed.rgb, working, paint);
+            } else {
+                for run in self.placed.runs() {
+                    let start = run.offset(width);
+                    let end = start + run.floats();
+                    blend::paint_into(
+                        &mut canvas.rgb[start..end],
+                        &self.placed.rgb[start..end],
+                        working,
+                        paint,
+                    );
+                }
+            }
         }
         Ok(canvas)
     }
@@ -245,6 +319,8 @@ impl Frames<'_> {
                 let _ = decoder.finish();
             }
             self.trackers.remove(&layer);
+            self.geometry.remove(&layer);
+            self.grades.remove(&layer);
         }
     }
 }

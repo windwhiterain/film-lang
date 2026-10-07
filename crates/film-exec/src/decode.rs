@@ -46,14 +46,14 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
 use film_ir::Frame;
 use film_render::colour::{Rgb, Yuv};
 
 use crate::plan::{Layer, SourceColour};
-use crate::{Canvas, ExecError, Working, tool_path};
+use crate::{tool_path, Canvas, ExecError, Working};
 
 /// The pixel format every decoder produces. Full chroma, 16-bit, planar.
 pub const PIX_FMT: &str = "yuv444p16le";
@@ -169,9 +169,12 @@ pub fn to_working(frame: &RawFrame, colour: SourceColour, working: Working, out:
 
 /// Paint a working-space RGB layer onto a canvas, opaquely.
 ///
-/// Overwriting rather than blending is not a simplification to revisit: it *is*
-/// the correct answer for a hard cut. `blend.rs` in Phase 3 is where an alpha
-/// arrives. This copy is the whole compositor.
+/// The hard cut, and correct as such — this was the whole compositor in Phase 2.
+/// It is not what the render loop calls any more: [`crate::blend::paint_into`]
+/// took over with the alpha a transition brings, and an opaque copy left beside it
+/// is a second way to paint a layer, one of which is wrong for every join in the
+/// film.
+#[allow(dead_code)]
 pub fn paint(canvas: &mut Canvas, layer: &[f32]) {
     let n = canvas.pixels().min(layer.len() / 3);
     canvas.rgb[..n * 3].copy_from_slice(&layer[..n * 3]);

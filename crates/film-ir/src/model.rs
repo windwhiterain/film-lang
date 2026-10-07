@@ -457,6 +457,43 @@ impl Grade {
         ]
     }
 
+    /// The value this knob holds when it is not named, which is the value the
+    /// grading maths calls the identity.
+    ///
+    /// **An exhaustive match on purpose.** This table and
+    /// `film_exec::grade::Grade::default` are two answers to "what is neutral",
+    /// written down twice, and the only thing keeping them the same answer is
+    /// that a knob added to [`Grade`] without a line here is a build error. A
+    /// seventh knob that defaulted to zero in one crate and to one in the other
+    /// would otherwise be a film that renders differently depending on which side
+    /// of the boundary the field was added to — and no test would see it, because
+    /// both tables would still be internally consistent.
+    pub fn neutral(name: &str) -> f64 {
+        match name {
+            // An offset: zero changes nothing.
+            "brightness" | "exposure" => 0.0,
+            // A slope or a power: one changes nothing.
+            "contrast" | "saturation" | "gamma" => 1.0,
+            // D65, the white BT.709 is defined against.
+            "temperature" => REFERENCE_KELVIN as f64,
+            other => unreachable!("no neutral value is defined for grade knob `{other}`"),
+        }
+    }
+
+    /// Every knob's name and neutral value, in declaration order.
+    ///
+    /// What the schema publishes, so an agent reading only the schema learns both
+    /// which knobs exist and what leaving one out costs. Derived from
+    /// [`Grade::knobs`] and [`Grade::neutral`] rather than written down, so it
+    /// cannot name a knob the type does not have or miss one it does.
+    pub fn declared_neutrals() -> Vec<(&'static str, f64)> {
+        Grade::default()
+            .knobs()
+            .iter()
+            .map(|(name, _)| (*name, Grade::neutral(name)))
+            .collect()
+    }
+
     /// Does this grade say anything? A block that names no knob is the same as no
     /// block, and keeping it out of the serialised document is the same reason
     /// `Clip.speed` keeps `1.0` out.

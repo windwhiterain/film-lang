@@ -25,7 +25,7 @@
 //! the one that matters most: it reads the advertised names back through serde.
 
 use film_ir::schema::schema_with_notes;
-use film_ir::{Filter, Interp, Timebase, Transition};
+use film_ir::{BlendMode, Filter, Grade, Interp, Timebase, Transition};
 
 fn conventions() -> serde_json::Value {
     schema_with_notes()
@@ -307,4 +307,186 @@ fn every_filter_arm_is_tagged_with_exactly_one_op() {
             "the op tag must be required or an arm is reachable without one: {arm}"
         );
     }
+}
+
+// ===========================================================================
+// The lists the authoring surface publishes
+// ===========================================================================
+
+/// Every blend mode the conventions name is a mode the enum has, every mode the
+/// enum has is named, and the whole list deserialises.
+///
+/// The third half is the one that matters, and it is the same argument as the
+/// filter ops above: a name in prose is a promise to an agent that this string
+/// is what goes on the wire. Read it back through the deserializer or it is only
+/// a list of words.
+#[test]
+fn the_blend_mode_list_is_the_enum_and_every_one_of_them_deserialises() {
+    let c = conventions();
+    let listed = as_strings(&c["blend_modes"]);
+
+    let mut from_enum: Vec<String> = BlendMode::ALL
+        .iter()
+        .map(|m| m.name().to_string())
+        .collect();
+    let mut sorted_listed = listed.clone();
+    let mut sorted_enum = from_enum.clone();
+    sorted_listed.sort();
+    sorted_enum.sort();
+    assert_eq!(
+        sorted_listed, sorted_enum,
+        "the conventions and BlendMode::ALL disagree about the mode set"
+    );
+    assert_eq!(listed.len(), from_enum.len(), "a mode may not appear twice");
+
+    for mode in &listed {
+        let parsed: Result<BlendMode, _> = serde_json::from_value(serde_json::json!(mode));
+        assert!(
+            parsed.is_ok(),
+            "`{mode}` is advertised as a blend mode but does not deserialize"
+        );
+    }
+    // The schema admits exactly these, read from the generated JSON Schema rather
+    // than from the type, so a mode added without listing it is a failing test.
+    // A defaulted enum lands in the schema under `allOf`, so both spellings of
+    // "here is the set" are read; a helper that only understood one of them would
+    // compare an empty set against the real one and pass.
+    let blend_schema = &serde_json::to_value(film_ir::schema::film_schema()).expect("schema json")
+        ["properties"]["tracks"]["items"]["properties"]["clips"]["items"]["properties"]["blend"];
+    let from_schema: std::collections::BTreeSet<String> =
+        enum_values(blend_schema).into_iter().collect();
+    assert!(
+        !from_schema.is_empty(),
+        "the schema must publish the blend vocabulary, or this check is vacuous: {blend_schema}"
+    );
+    assert_eq!(
+        from_schema,
+        from_enum
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the generated schema and the conventions disagree about the blend modes"
+    );
+}
+
+/// Every `enum` a schema node states, at any depth below it.
+///
+/// `schemars` splits a unit enum whose variants carry doc comments into a `oneOf`
+/// of single-value arms, and writes a defaulted one under `allOf`, so a reader
+/// that only looks for a top-level `enum` finds nothing and concludes — wrongly —
+/// that the set is empty. Walking both is what makes this check non-vacuous.
+fn enum_values(node: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(values) = node.get("enum").and_then(serde_json::Value::as_array) {
+        out.extend(values.iter().filter_map(|v| v.as_str().map(str::to_string)));
+    }
+    for key in ["allOf", "oneOf", "anyOf"] {
+        if let Some(arms) = node.get(key).and_then(serde_json::Value::as_array) {
+            for arm in arms {
+                out.extend(enum_values(arm));
+            }
+        }
+    }
+    out
+}
+
+/// Every grade knob the conventions name is a knob the type has, with the neutral
+/// value that type says, and naming it twice is a contradiction.
+#[test]
+fn the_grade_knob_list_is_the_type_and_its_neutral_values() {
+    let c = conventions();
+    let listed = c["grade_knobs"].as_array().expect("grade_knobs is a list");
+    let from_type = Grade::declared_neutrals();
+    assert_eq!(
+        listed.len(),
+        from_type.len(),
+        "the conventions list {} knobs and the type has {}",
+        listed.len(),
+        from_type.len()
+    );
+
+    let mut names = std::collections::BTreeSet::new();
+    for (entry, (name, neutral)) in listed.iter().zip(from_type.iter()) {
+        assert_eq!(
+            entry["knob"],
+            serde_json::json!(name),
+            "knob order must match the type"
+        );
+        assert_eq!(
+            entry["neutral"],
+            serde_json::json!(neutral),
+            "knob `{name}`: the schema tells an agent the wrong value for leaving it out"
+        );
+        assert!(
+            names.insert(*name),
+            "knob `{name}` is listed twice, and two neutrals would be two answers"
+        );
+    }
+    // Every knob the type has must be in the schema's clip object, or the list is
+    // describing something the document cannot express.
+    let clip_props = &serde_json::to_value(film_ir::schema::film_schema()).expect("schema json")["properties"]
+        ["tracks"]["items"]["properties"]["clips"]["items"]["properties"];
+    let grade = &clip_props["grade"]["properties"];
+    for (name, _) in &from_type {
+        assert!(
+            grade.get(*name).is_some(),
+            "grade knob `{name}` exists in the type but the schema does not accept it"
+        );
+    }
+    // And nothing in that object that the type does not have, which would be a
+    // field an agent can write and no rule can name.
+    let declared: std::collections::BTreeSet<&str> = from_type.iter().map(|(n, _)| *n).collect();
+    let published: std::collections::BTreeSet<&str> = grade
+        .as_object()
+        .expect("grade is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        published, declared,
+        "the schema's grade object and the type's knob list disagree"
+    );
+}
+
+/// The five new fields are all named, and each one's prose states the rule that
+/// refuses the mistake rather than only saying the field exists.
+#[test]
+fn each_new_field_states_its_own_rule() {
+    let c = conventions();
+    for (key, code) in [
+        ("track_order", "E034"),
+        ("layer_opacity", "E035"),
+        ("grade", "E036"),
+        ("pivot", "E039"),
+    ] {
+        let text = c[key].as_str().expect("prose").to_string();
+        assert!(
+            text.contains(code),
+            "conventions for `{key}` must name {code}, the code that refuses the mistake: {text}"
+        );
+    }
+    // E037 is the overlap between the grade block and the old filter, so it is
+    // named in the grade prose.
+    assert!(
+        c["grade"].as_str().expect("prose").contains("E037"),
+        "the grade prose must name E037, the knob named in two places"
+    );
+}
+
+/// The blend prose and the blend list agree, so the sentence that explains the
+/// field cannot be describing a vocabulary the machine-readable list beside it
+/// does not have.
+#[test]
+fn the_blend_prose_agrees_with_the_blend_list() {
+    let c = conventions();
+    let text = c["blend"].as_str().expect("prose");
+    assert!(
+        text.contains("blend_modes"),
+        "the blend prose must point at the derived list rather than restate it: {text}"
+    );
+    assert!(
+        !text.contains("normal"),
+        "the blend prose must not restate any mode name; the list beside it is the \
+         one source, and prose that copies it is a second one: {text}"
+    );
 }

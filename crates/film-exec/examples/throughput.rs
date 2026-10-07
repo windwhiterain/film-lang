@@ -57,6 +57,14 @@ fn main() {
         verify(PathBuf::from(&args[1]));
         return;
     }
+    if args.first().map(String::as_str) == Some("stages") {
+        // The stage table alone, over more trials. This machine has intermittent
+        // contention from whatever else is on the desktop, so a short window
+        // with many samples is more trustworthy than a long one with few.
+        let trials: u64 = args.get(1).and_then(|t| t.parse().ok()).unwrap_or(7);
+        stage_table(&bench_dir(), trials);
+        return;
+    }
     match film_exec::tool_path("ffmpeg") {
         Ok(p) if p.is_file() => {}
         _ => {
@@ -68,7 +76,8 @@ fn main() {
     println!("bench dir: {}", dir.display());
     println!("{} threads, release profile", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0));
 
-    stage_table(&dir);
+    stage_table(&dir, 3);
+    transfer_function_cost(&dir);
     draw_ablation(&dir);
     area_sweep(&dir);
     frames_sweep(&dir);
@@ -81,8 +90,7 @@ fn main() {
 // The stage table
 // ===========================================================================
 
-fn stage_table(dir: &Path) {
-    let frames = 240u64;
+fn stage_table(dir: &Path, trials: u64) {    let frames = 240u64;
     let (w, h) = CANVAS;
     println!("\n================ stages, {} frames at {w}x{h} ================", frames);
     let root = dir.join("stages");
@@ -93,24 +101,31 @@ fn stage_table(dir: &Path) {
     let layer = &plan.layers[0];
     let pixels = (w as u64) * (h as u64);
 
-    let decode = time(|| {
-        decode_once(&root, layer, frames, w, h)
+    let trials = trials;
+    let decode = best_of(trials, || {
+        time(|| {
+            decode_once(&root, layer, frames, w, h)
+        })
     });
 
     // One decoded frame, held. This is what the pull loop already keeps.
     let raw = decode_frame(&root, layer, w, h);
 
-    let parts = composite_parts(&raw, w, h, frames);
+    let parts = composite_parts(&raw, w, h, frames, trials);
     let composite = parts.total;
 
     let (convert, write) = encode_parts(&root, &film, frames, w, h);
 
-    let render = time(|| {
-        render_once(&root, &film, frames, w, h)
+    let render = best_of(trials, || {
+        time(|| {
+            render_once(&root, &film, frames, w, h)
+        })
     });
 
-    let delivery = time(|| {
-        delivery_once(&root, &film, frames, w, h, "delivery.mp4")
+    let delivery = best_of(trials, || {
+        time(|| {
+            delivery_once(&root, &film, frames, w, h, "delivery.mp4")
+        })
     });
 
     let mpix = (pixels * frames) as f64 / 1.0e6;
@@ -146,6 +161,102 @@ fn row(name: &str, total: Duration, frames: u64, pixels: u64) {
         ms / frames as f64,
         (pixels * frames) as f64 / 1.0e6 / total.as_secs_f64().max(1e-9)
     );
+}
+
+// ===========================================================================
+// The sRGB transfer function
+// ===========================================================================
+
+/// How much of the remaining time is the working-space transfer function.
+///
+/// The same pixels, timed through the same two functions, with the working
+/// space set to `linear` and then to `gamma_srgb`. Nothing else about the two
+/// runs differs: same decoded frame, same canvas, same iteration count, same
+/// destination. The only change is whether `WorkingSpace::decode` and
+/// `WorkingSpace::encode` evaluate `srgb_to_linear` / `linear_to_srgb` — which
+/// are a `powf` each — or return their argument.
+///
+/// So the difference between the two columns *is* the cost of six `powf` calls a
+/// pixel: three on the way in, three on the way out. It is worth measuring
+/// because it is the part of the pipeline no amount of buffer or index work can
+/// reach, and because the number decides whether more optimisation is worth
+/// attempting at all.
+fn transfer_function_cost(dir: &Path) {
+    println!("\n================ cost of the sRGB transfer function ================");
+    let (w, h) = CANVAS;
+    let frames = 90u64;
+    let root = dir.join("transfer");
+    let _ = std::fs::create_dir_all(&root);
+    let name = format!("src_{w}x{h}.mkv");
+    make_source(&root, &name, 30, w, h);
+    let film = film_for(&name, w, h, 30, 1);
+    let plan = Plan::compile(&film).expect("a valid plan");
+    let raw = decode_frame(&root, &plan.layers[0], w, h);
+    let pixels = (w as usize) * (h as usize);
+    let fps: Fps = RATE.parse().expect("a rate");
+    let spec = EncodeSpec::new(w, h, fps);
+
+    let mut scratch = vec![0.0f32; pixels * 3];
+    // Two canvases holding the same numbers, differing only in the working
+    // space they declare, because that is what `to_yuv444p16` reads.
+    let mut canvas_linear = Canvas::sized(w, h, Working::Linear, Frame(0));
+    let mut canvas_gamma = Canvas::sized(w, h, Working::GammaSrgb, Frame(0));
+    for (i, v) in canvas_linear.rgb.iter_mut().enumerate() {
+        *v = ((i % 251) as f32) / 251.0;
+    }
+    canvas_gamma.rgb.copy_from_slice(&canvas_linear.rgb);
+
+    let per_frame = |d: Duration| d.as_secs_f64() * 1000.0 / frames as f64;
+    let mut read = |working: Working| {
+        timed(3, || {
+            for _ in 0..frames {
+                to_working(
+                    std::hint::black_box(&raw),
+                    SourceColour::default(),
+                    working,
+                    std::hint::black_box(&mut scratch),
+                );
+            }
+        })
+    };
+    let write = |canvas: &Canvas| {
+        timed(3, || {
+            for _ in 0..frames {
+                let bytes = to_yuv444p16(std::hint::black_box(canvas), &spec);
+                std::hint::black_box(&bytes);
+            }
+        })
+    };
+
+    let (read_linear, read_gamma) = (read(Working::Linear), read(Working::GammaSrgb));
+    let (write_linear, write_gamma) = (
+        write(&canvas_linear),
+        write(&canvas_gamma),
+    );
+
+    println!("{:<34} {:>11} {:>13} {:>10}", "one pass over one frame", "linear", "gamma_srgb", "transfer");
+    println!("{}", "-".repeat(72));
+    println!(
+        "{:<34} {:>9.2}ms {:>11.2}ms {:>9.2}ms",
+        "to_working (read boundary)",
+        per_frame(read_linear),
+        per_frame(read_gamma),
+        per_frame(read_linear) - per_frame(read_gamma)
+    );
+    println!(
+        "{:<34} {:>9.2}ms {:>11.2}ms {:>9.2}ms",
+        "to_yuv444p16 (write boundary)",
+        per_frame(write_linear),
+        per_frame(write_gamma),
+        per_frame(write_linear) - per_frame(write_gamma)
+    );
+    let transfer = (per_frame(read_linear) - per_frame(read_gamma))
+        + (per_frame(write_linear) - per_frame(write_gamma));
+    println!("{}", "-".repeat(72));
+    println!("both boundaries together: {transfer:.2} ms/frame of transfer function");
+    println!("that is six powf calls a pixel, and it is not reachable by buffer or");
+    println!("index work: only the declared working space removes it, and doing so");
+    println!("changes the pixels, which is why it is reported rather than taken.");
 }
 
 // ===========================================================================
@@ -289,7 +400,7 @@ struct CompositeParts {
 ///
 /// The four steps are the four `Frames::compose` does between `frame_at` and the
 /// end of the layer loop, in the same order, on one held frame.
-fn composite_parts(raw: &RawFrame, w: u32, h: u32, iterations: u64) -> CompositeParts {
+fn composite_parts(raw: &RawFrame, w: u32, h: u32, iterations: u64, trials: u64) -> CompositeParts {
     let picture = (w, h);
     let pixels = (w as usize) * (h as usize);
     let mut scratch = vec![0.0f32; pixels * 3];
@@ -306,7 +417,7 @@ fn composite_parts(raw: &RawFrame, w: u32, h: u32, iterations: u64) -> Composite
         step(raw, &mut scratch, &mut placed, &mut canvas, &transform, &setting, paint, picture);
     }
 
-    let total = time(|| {
+    let total = timed(trials, || {
         for _ in 0..iterations {
             step(
                 std::hint::black_box(raw),
@@ -322,7 +433,7 @@ fn composite_parts(raw: &RawFrame, w: u32, h: u32, iterations: u64) -> Composite
     });
 
     // Each part on its own, so a slow step cannot hide behind a fast one.
-    let to_working_time = time(|| {
+    let to_working_time = timed(trials, || {
         for _ in 0..iterations {
             to_working(
                 std::hint::black_box(raw),
@@ -335,7 +446,7 @@ fn composite_parts(raw: &RawFrame, w: u32, h: u32, iterations: u64) -> Composite
 
     // Draw reads `scratch`, so it needs a real picture in hand.
     to_working(raw, SourceColour::default(), Working::Linear, &mut scratch);
-    let draw = time(|| {
+    let draw = timed(trials, || {
         for _ in 0..iterations {
             transform.draw(
                 std::hint::black_box(&mut placed),
@@ -345,7 +456,7 @@ fn composite_parts(raw: &RawFrame, w: u32, h: u32, iterations: u64) -> Composite
         }
     });
 
-    let grade_time = time(|| {
+    let grade_time = timed(trials, || {
         for _ in 0..iterations {
             setting.apply_covered(
                 std::hint::black_box(&mut placed.rgb),
@@ -354,7 +465,7 @@ fn composite_parts(raw: &RawFrame, w: u32, h: u32, iterations: u64) -> Composite
         }
     });
 
-    let blend_time = time(|| {
+    let blend_time = timed(trials, || {
         for _ in 0..iterations {
             paint_into(
                 std::hint::black_box(&mut canvas.rgb),
@@ -488,22 +599,26 @@ fn encode_parts(root: &Path, _film: &Film, frames: u64, w: u32, h: u32) -> (Dura
     }
     let spec = EncodeSpec::new(w, h, fps);
 
-    let convert = time(|| {
-        for _ in 0..frames {
-            let bytes = to_yuv444p16(std::hint::black_box(&canvas), &spec);
-            std::hint::black_box(&bytes);
-        }
+    let convert = best_of(3, || {
+        time(|| {
+            for _ in 0..frames {
+                let bytes = to_yuv444p16(std::hint::black_box(&canvas), &spec);
+                std::hint::black_box(&bytes);
+            }
+        })
     });
 
-    let write = time(|| {
-        let out = root.join("encode_parts.mp4");
-        let mut encoder = Encoder::open(&out, &spec).expect("an encoder");
-        for _ in 0..frames {
-            encoder
-                .write(std::hint::black_box(&canvas))
-                .expect("a written frame");
-        }
-        encoder.finish().expect("a finished encode");
+    let write = best_of(3, || {
+        time(|| {
+            let out = root.join("encode_parts.mp4");
+            let mut encoder = Encoder::open(&out, &spec).expect("an encoder");
+            for _ in 0..frames {
+                encoder
+                    .write(std::hint::black_box(&canvas))
+                    .expect("a written frame");
+            }
+            encoder.finish().expect("a finished encode");
+        })
     });
 
     (convert, write)
@@ -625,6 +740,47 @@ fn draw_ablation(dir: &Path) {
         c - b,
         (c - b) / c * 100.0
     );
+
+    // What `draw` spends before its pixel loop: `Placed::split_into_planes`
+    // de-interleaves the layer into three planes, and `Placed::clear` refills
+    // the coverage map. Measured against the real `draw` so the two halves can
+    // be added up rather than guessed at.
+    let mut placed = Placed::new(picture);
+    let split = time(|| {
+        for _ in 0..frames {
+            for (i, triple) in interleaved.chunks_exact(3).enumerate() {
+                planes[0][i] = triple[0];
+                planes[1][i] = triple[1];
+                planes[2][i] = triple[2];
+            }
+        }
+        std::hint::black_box(&planes);
+    })
+    .as_secs_f64()
+        * 1000.0
+        / frames as f64;
+    let transform = Transform::identity(picture);
+    let real = time(|| {
+        for _ in 0..frames {
+            transform.draw(
+                std::hint::black_box(&mut placed),
+                std::hint::black_box(&interleaved),
+                picture,
+            );
+        }
+    })
+    .as_secs_f64()
+        * 1000.0
+        / frames as f64;
+    println!("{}", "-".repeat(66));
+    println!("the real geom::draw             {real:>8.2} ms/frame");
+    println!("  its pixel loop (ablation)     {c:>8.2} ms/frame ({:>5.1}%)", c / real * 100.0);
+    println!("  de-interleave into 3 planes   {split:>8.2} ms/frame ({:>5.1}%)", split / real * 100.0);
+    println!(
+        "  the rest (clear + place)      {:>8.2} ms/frame ({:>5.1}%)",
+        real - c - split,
+        (real - c - split) / real * 100.0
+    );
     println!();
     println!("footprint() and preimage() are both per-pixel here, and both are");
     println!("invariant-or-affine in the pixel: the 'geometry only' row is the");
@@ -648,7 +804,7 @@ fn area_sweep(dir: &Path) {
         let film = film_for(&name, w, h, frames as i64, 1);
         let plan = Plan::compile(&film).expect("a valid plan");
         let raw = decode_frame(&root, &plan.layers[0], w, h);
-        let parts = composite_parts(&raw, w, h, frames);
+        let parts = composite_parts(&raw, w, h, frames, 1);
         let per_frame = parts.total.as_secs_f64() * 1000.0 / frames as f64;
         let pixels = (w as u64) * (h as u64);
         let first = *base.get_or_insert(per_frame);
@@ -676,7 +832,7 @@ fn frames_sweep(dir: &Path) {
     let plan = Plan::compile(&film).expect("a valid plan");
     let raw = decode_frame(&root, &plan.layers[0], w, h);
     for frames in [30u64, 90, 270] {
-        let parts = composite_parts(&raw, w, h, frames);
+        let parts = composite_parts(&raw, w, h, frames, 1);
         let per_frame = parts.total.as_secs_f64() * 1000.0 / frames as f64;
         println!(
             "{frames:<10} {per_frame:>12.2} {:>12.2}",
@@ -831,6 +987,32 @@ fn time<T>(mut body: impl FnMut() -> T) -> Duration {
     let elapsed = start.elapsed();
     std::hint::black_box(out);
     elapsed
+}
+
+/// The fastest of `runs` trials.
+///
+/// A single sample on this machine is not a measurement: a stray ffmpeg or a
+/// background build moves a stage by 3x while leaving the others alone, which
+/// is how a real improvement looks like a regression. The minimum is the sample
+/// least contaminated by whatever else the machine was doing, and it is the
+/// same convention every other benchmark in the ecosystem uses.
+fn best_of(runs: u64, mut body: impl FnMut() -> Duration) -> Duration {
+    let mut best = Duration::MAX;
+    for _ in 0..runs {
+        best = best.min(body());
+    }
+    best
+}
+
+/// The fastest elapsed time over `runs` executions of `body`.
+fn timed(runs: u64, mut body: impl FnMut()) -> Duration {
+    let mut best = Duration::MAX;
+    for _ in 0..runs {
+        let start = Instant::now();
+        body();
+        best = best.min(start.elapsed());
+    }
+    best
 }
 
 /// A lossless clip whose every frame differs, so a reused frame cannot hide a

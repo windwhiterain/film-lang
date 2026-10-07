@@ -1,8 +1,9 @@
 //! `film-ir` — the film-lang intermediate representation.
 //!
 //! One `Film` document is the whole contract between an agent and the
-//! renderer. The agent writes it; `film-render` reads it; nothing else is
-//! allowed to know what an ffmpeg filter string looks like.
+//! renderer. The agent writes it; `film-exec` compiles it and renders it. No
+//! crate turns it into an ffmpeg filter string, because nothing downstream of
+//! the compositor speaks that language.
 //!
 //! Three properties are load-bearing, and everything here serves them:
 //!

@@ -2,10 +2,10 @@
 //!
 //! # This is a port, not a rewrite
 //!
-//! Every rule in [`document`] was bought with a defect. The old file is
-//! `crates/film-render/src/captions.rs` and it is the only implementation that
-//! has ever worked, so its semantics are carried over verbatim rather than
-//! re-derived — four of them encode bugs that were found once already and would
+//! Every rule in [`document`] was bought with a defect. The only implementation
+//! that has ever worked was the filtergraph renderer's, which is gone; its
+//! semantics are carried over verbatim rather than re-derived — four of them
+//! encode bugs that were found once already and would
 //! be found again, slowly, if they were re-thought:
 //!
 //! 1. **Style names are distinct and never `Default`.** libass resolves a

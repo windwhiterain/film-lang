@@ -15,7 +15,7 @@
 //!
 //! * The **static** path put the canvas fit in the picture tail and then
 //!   appended the clip's filters, with nothing after them
-//!   (`film_render::graph`, `trim,...,fps,scale=..force_original_aspect_ratio,
+//!   (`trim,...,fps,scale=..force_original_aspect_ratio,
 //!   pad=..` then `,crop=`, `,rotate=`).
 //! * The **animated** path always re-fitted at the end of every span
 //!   (`fit_to_frame` or `fit_scaled_to_canvas`).

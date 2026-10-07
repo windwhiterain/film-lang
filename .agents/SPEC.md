@@ -252,31 +252,59 @@ preview.rs  预览四形态
 
 ---
 
-## 8. 已知活缺陷(本轮修复)
+## 8. 缺陷台账
 
-新内核天然修掉的:
+每条**指名强制它的测试**(SPEC §7)。"已修"必须有测试名,否则按未修计。
 
-| 缺陷 | 现在 | 新内核 |
-|---|---|---|
-| `Motion.x` / `Motion.y` 接了链但什么都不做 | 静默空转,退出码 0 | 平移是几何的一行 |
-| 静态与动画变换合成顺序不统一 | 两条路径顺序相反 | 单一显式顺序 |
-| 静态 `Rotate` 不发输出尺寸 | FFmpeg 填角,未验证 | 显式输出尺寸与填充 |
-| `Speed::mean()` 是梯形估算 | 变速 clip 长度全是近似 | 精确整数积分 |
-| `av_drift` 用错 fps 字段 | `output.fps` vs `meta.fps` | 单一时间来源 |
+### 8.1 新内核天然修掉的
 
-显式修掉的:
-
-| 缺陷 | 位置 |
+| 缺陷 | 强制它的测试 |
 |---|---|
-| 素材色彩属性不在 IR | `MediaInfo` 新增 matrix/range/primaries/transfer |
-| 区间渲染让门的时间码静默全错 | `GateOptions` 新增 `frame_origin` |
-| W003 缺 `field` | `validate.rs` |
-| E033 的 `field` 格式不一致 | `validate.rs` |
-| 响度门指向不存在的 `--tolerance` | `gates.rs` |
-| `Profile.target_lufs` 是死的 | 响度门真的读它 |
-| 质量门阈值完全不可配置 | `GateOptions` 可配置 |
-| schema conventions 块手工维护 | 改为从枚举生成 + 真值断言 |
-| `stage` 缺 `plan:` / `render:` | agent 能分辨渲染失败与门失败 |
+| `Motion.x` / `Motion.y` 接了链但什么都不做,退出码 0 | `tests/motion.rs::a_pan_moves_the_picture_in_a_real_render` |
+| 静态与动画变换合成顺序不统一 | `tests/motion.rs::the_grade_order_is_the_one_that_is_stated` |
+| 静态 `Rotate` 不发输出尺寸,FFmpeg 填角 | `tests/geometry.rs`(显式输出尺寸与空角不绘制) |
+| `Speed::mean()` 梯形估算,变速镜长度全是近似 | `tests/ledger.rs`(精确整数积分) |
+| `av_drift` 用 `output.fps` 而其余门用 `meta.fps` | 单一时间来源,`src/encode.rs` |
+
+### 8.2 已修
+
+| 缺陷 | 强制它的测试 |
+|---|---|
+| W003 缺 `field` | `crates/film-ir/tests/schema_conventions.rs` + `validate.rs` |
+| E033 的 `field` 格式不一致(点分隔 vs 方括号) | 同上 |
+| schema conventions 块手工维护 | `schema_conventions.rs` 从 `Interp::ALL` / `Timebase::ALL` / `Transition::all()` / `Filter::all()` 派生,漏一个变体即编译错误 |
+
+### 8.3 本轮修,进行中
+
+审计 `film-render` 的 115 个测试时发现、**已补但尚未验证**的缺口(删除旧 crate 时一并带走):
+
+| 缺口 | 搬运为 |
+|---|---|
+| 交付边界不声明输出像素格式(删掉 `format=yuv420p` 全套仍绿) | `tests/codec_args.rs::the_write_boundary_conforms_the_delivery_to_4_2_0` |
+| 全套没有一个测试用 `speed ≠ 1.0` 断言过 `total_frames()` | `tests/ledger.rs::a_speeding_clip_declares_the_scaled_length_and_the_total_follows_it` |
+| 静音判定逐床做而非对整条混音(夹一条静音插片会整体绕过响度门) | `tests/audio_mix.rs::the_silence_decision_is_over_the_whole_mix_and_not_over_each_bed` |
+| ASS 文档不声明画布 `PlayResX/Y`,libass 退回 384×288,字幕全部错位 | `tests/captions.rs::the_document_declares_the_canvas_as_its_play_resolution` |
+| `Motion::curves()` 与类型脱节 → 属性逃过校验且 issue 无字段名 | `crates/film-ir/tests/`,结构化而非硬编码清单 |
+
+其余本轮修,同样进行中:
+
+| 缺陷 | 状态 |
+|---|---|
+| 区间渲染让门的时间码静默全错 | `GateOptions.frame_origin` |
+| 响度门指向不存在的 `--tolerance` | 改为指向真实机制 |
+| `Profile.target_lufs` 是死字段 | 响度门分成两个可区分的判定 |
+| 质量门阈值完全不可配置 | `film-gate/src/config.rs` 的 JSON 阈值文档 |
+| `stage` 缺 `run:render`,渲染失败与工具缺失无法分辨 | 渲染失败也要带 stage |
+| IR 无法指名 `order` / `opacity` / `blend` / 曝光 / 色温 / pivot | SPEC §4 的 jsonc 片段要变成真的 |
+
+### 8.4 仍未修(必须带走)
+
+| 缺陷 | 为什么没修 |
+|---|---|
+| 素材色彩属性不在 IR,`SourceColour::DEFAULT` 是猜测 | 等 `film-ir` 让出写权;`Plan::compile_with` 已预留接口,落地是改一个调用点 |
+| `numeric::atempo_stages` 在 `speed <= 0` 不终止 | E029 已要求 `speed_curve` 每键 > 0,validate 后不可达;但它现在是 `film-exec` 的公开 API |
+| libass 无视字幕主色的 alpha 字节(`#FFFFFF00` == `#FFFFFFFF`) | libass 行为,绕它就得让字幕对自己的样式撒谎;已报告,见 ADR 0005 |
+| `film-exec/src/geom.rs` 等处仍引用已删除的 `film-render` 模块 | 随删除批次清理 |
 
 ---
 

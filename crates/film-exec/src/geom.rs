@@ -101,6 +101,8 @@
 //!   the answer "these runs of pixels, and not the rest"; it is not a second
 //!   opinion about what a layer weighs.
 
+use std::ops::Range;
+
 use film_ir::{Curve, Frame, Timebase};
 use serde::{Deserialize, Serialize};
 
@@ -340,48 +342,116 @@ impl Transform {
     /// not cover are left **uncovered** rather than filled: a rotation's vacated
     /// corner shows the layer beneath, and a picture panned off the edge does not
     /// leave a black stripe behind it.
+    /// Resample `layer` through this transform into `into`.
+    ///
+    /// `into` must already be prepared for the canvas size; it is not resized
+    /// here, so a frame loop pays for the buffer once. Pixels the transform does
+    /// not cover are left **uncovered** rather than filled: a rotation's vacated
+    /// corner shows the layer beneath, and a picture panned off the edge does not
+    /// leave a black stripe behind it.
+    ///
+    /// This is the whole-frame draw, and it is one call to [`Draw::rows`] over
+    /// every row — the same loop a row band runs, over a different `rows` and a
+    /// differently addressed surface. There is no second implementation for a
+    /// worker to run, which is the mechanism behind a parallel frame being a set
+    /// of disjoint sequential frames rather than a decomposition of one.
     pub fn draw(&self, into: &mut Placed, layer: &[f32], picture: (u32, u32)) -> Drawn {
-        into.clear();
-        let Some(placement) = self.place(picture, into.view) else {
-            return Drawn {
-                region: Rect {
-                    x: 0,
-                    y: 0,
-                    w: 0,
-                    h: 0,
-                },
-                bbox: Rect {
-                    x: 0,
-                    y: 0,
-                    w: 0,
-                    h: 0,
-                },
-                finish: Finish::Pad,
-                covered: 0,
-            };
+        let Some(draw) = self.resolve(picture, into.view) else {
+            // Nothing lands on this canvas, so the surface must not be left
+            // claiming a previous layer's coverage: `Drawn::empty` reports zero
+            // covered and `covered` has to agree with it.
+            into.clear();
+            return Drawn::empty();
         };
-        into.split_into_planes(layer, picture);
-        let sampler = Sampler::new(&placement);
+        into.prepare_planes(picture);
+        into.transpose_rows(layer, picture);
+        let height = into.height;
+        let mut surface = into
+            .surface_bands(&[0..height])
+            .pop()
+            .expect("one row range is one band");
+        let covered = draw.rows(&mut surface, &(0..height));
+        draw.drawn(covered)
+    }
+
+    /// Resolve this transform once for a canvas, so a frame's rows can be drawn
+    /// on several workers without each of them re-deriving the same placement.
+    ///
+    /// `None` when the crop window holds nothing of the picture, which is
+    /// [`Transform::place`]'s answer for the same reason: there is no placement
+    /// to report rather than a placement of zero size.
+    pub fn resolve(&self, picture: (u32, u32), canvas: (u32, u32)) -> Option<Draw> {
+        self.place(picture, canvas).map(|placement| {
+            let sampler = Sampler::new(&placement);
+            Draw { placement, sampler }
+        })
+    }
+}
+
+/// One frame's draw, resolved and ready to be split by row.
+///
+/// The placement and the sampler are derived once per frame rather than once per
+/// band: both are a function of the transform and the canvas alone, so deriving
+/// them per band would compute the same two numbers on every core.
+#[derive(Debug, Clone, Copy)]
+pub struct Draw {
+    placement: Placement,
+    sampler: Sampler,
+}
+
+impl Draw {
+    /// This draw's `region`, `bbox` and `finish`, with `covered` supplied.
+    ///
+    /// The covered count is a parameter because it is the one thing about a draw
+    /// that belongs to no single band: it is the sum over the bands, and the sum
+    /// is over integers.
+    pub fn drawn(&self, covered: u64) -> Drawn {
+        Drawn {
+            region: self.placement.region,
+            bbox: self.placement.bbox,
+            finish: self.placement.finish,
+            covered,
+        }
+    }
+
+    /// The canvas rows `rows` of `surface`, and how many of their pixels this
+    /// layer covers.
+    ///
+    /// `surface` holds the rows `rows` and nothing else, so `at` is band-local
+    /// and a band never names a pixel outside itself. For `rows` spanning the
+    /// whole canvas that is the addressing the single-threaded path has always
+    /// used, byte for byte.
+    ///
+    /// **The only implementation of the per-pixel draw.** A whole frame, a band
+    /// and a one-row band are this loop over a different `rows`.
+    pub fn rows(&self, surface: &mut Surface<'_>, rows: &Range<u32>) -> u64 {
+        // Every draw starts by forgetting the last one's coverage: a stale
+        // `true` would composite a picture that is not there.
+        surface.covered.fill(false);
+        let placement = &self.placement;
         // One per draw, not one per pixel: the footprint is read from the
         // placement's rotation and scale and from nothing else, so recomputing
         // it inside the loop recomputed the same two numbers a third of a
         // million times. `Sampler::new` already holds this pair.
-        let (half_x, half_y) = (sampler.half_x, sampler.half_y);
+        let (half_x, half_y) = (self.sampler.half_x, self.sampler.half_y);
         let mut covered = 0u64;
         let mut pixel = [0.0f32; 3];
 
         // The region can hang off the canvas, so the bounds are computed in `i64`
         // and clamped rather than added in `i32`: a pan of a very large number
         // would overflow the addition and wrap the loop round the whole canvas.
+        // The top and the bottom are then narrowed to this band's rows, which is
+        // the whole of what being a band means.
         let left = placement.region.x.max(0) as u32;
         let top = placement.region.y.max(0) as u32;
         let right = (placement.region.x as i64 + placement.region.w as i64)
-            .min(into.width as i64)
+            .min(surface.view.0 as i64)
             .max(0) as u32;
-        let bottom = (placement.region.y as i64 + placement.region.h as i64)
-            .min(into.height as i64)
-            .max(0) as u32;
-        for y in top..bottom {
+        let bottom = ((placement.region.y as i64 + placement.region.h as i64)
+            .min(surface.view.1 as i64)
+            .max(0) as u32)
+            .min(rows.end);
+        for y in top.max(rows.start)..bottom {
             for x in left..right {
                 let (x, y) = (x as f32, y as f32);
                 let (sx, sy) = placement.preimage(x + 0.5, y + 0.5);
@@ -390,19 +460,14 @@ impl Transform {
                 }
                 // Index space, which is what both kernels take.
                 let (ix, iy) = (sx - 0.5, sy - 0.5);
-                let at = into.width as usize * y as usize + x as usize;
-                sampler.sample_rgb(&into.planes, ix, iy, &mut pixel);
-                into.rgb[at * 3..at * 3 + 3].copy_from_slice(&pixel);
-                into.covered[at] = true;
+                let at = surface.width as usize * (y as usize - rows.start as usize) + x as usize;
+                self.sampler.sample_rgb(surface.planes, ix, iy, &mut pixel);
+                surface.rgb[at * 3..at * 3 + 3].copy_from_slice(&pixel);
+                surface.covered[at] = true;
                 covered += 1;
             }
         }
-        Drawn {
-            region: placement.region,
-            bbox: placement.bbox,
-            finish: placement.finish,
-            covered,
-        }
+        covered
     }
 }
 
@@ -499,6 +564,28 @@ pub struct Drawn {
     pub covered: u64,
 }
 
+impl Drawn {
+    /// Nothing landed: no region, no box, and no covered pixels.
+    pub fn empty() -> Drawn {
+        Drawn {
+            region: Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            },
+            bbox: Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            },
+            finish: Finish::Pad,
+            covered: 0,
+        }
+    }
+}
+
 /// A resampled layer sitting on the canvas, with the pixels it covers.
 ///
 /// The buffer is reusable frame to frame, which is what keeps a per-frame
@@ -563,15 +650,13 @@ impl Placed {
         self.height = view.1;
     }
 
-    /// Split an interleaved layer into the three planes, in place.
+    /// Make the planes the size of `picture`, so a worker can write its own rows
+    /// of them without any of them resizing underneath another worker.
     ///
-    /// The planes are the size of the **picture**, not of the canvas, because they
-    /// are what the sampler indexes. Those are the same size on the render path —
-    /// the decoder is opened at the view's size — and a caller that hands geometry
-    /// a higher-resolution picture than it draws onto gets a resize here rather
-    /// than an out-of-bounds write. In the ordinary case this is a length check
-    /// and no allocation.
-    fn split_into_planes(&mut self, layer: &[f32], picture: (u32, u32)) {
+    /// A length check and no allocation in the ordinary case. Called by the
+    /// caller rather than from inside the band loop for exactly that reason: the
+    /// resize is not a per-row decision and must not be taken concurrently.
+    pub fn prepare_planes(&mut self, picture: (u32, u32)) {
         let pixels = picture.0 as usize * picture.1 as usize;
         for plane in &mut self.planes {
             if plane.len() != pixels {
@@ -579,11 +664,67 @@ impl Placed {
                 plane.resize(pixels, 0.0);
             }
         }
-        for (index, triple) in layer.chunks_exact(3).take(pixels).enumerate() {
-            self.planes[0][index] = triple[0];
-            self.planes[1][index] = triple[1];
-            self.planes[2][index] = triple[2];
+    }
+
+    /// Split an interleaved layer into the three planes, in place, for the whole
+    /// picture.
+    pub(crate) fn transpose_rows(&mut self, layer: &[f32], picture: (u32, u32)) {
+        let pixels = picture.0 as usize * picture.1 as usize;
+        let [red, green, blue] = &mut self.planes;
+        transpose_rows(layer, [&mut red[..], &mut green[..], &mut blue[..]], pixels);
+    }
+
+    /// The three planes cut into one band per row range of the **picture**, in
+    /// the same order as `rows`.
+    ///
+    /// Every band of every plane is a different region of memory, so two workers
+    /// transposing two bands cannot collide — which is the property that lets the
+    /// transpose run in parallel at all.
+    pub(crate) fn plane_bands(
+        &mut self,
+        rows: &[Range<u32>],
+        picture_width: u32,
+    ) -> Vec<[&mut [f32]; 3]> {
+        let [red, green, blue] = &mut self.planes;
+        let r = crate::parallel::split_rows(&mut red[..], rows, picture_width);
+        let g = crate::parallel::split_rows(&mut green[..], rows, picture_width);
+        let b = crate::parallel::split_rows(&mut blue[..], rows, picture_width);
+        r.into_iter()
+            .zip(g)
+            .zip(b)
+            .map(|((r, g), b)| [r, g, b])
+            .collect()
+    }
+
+    /// The canvas surface cut into one [`Surface`] per row range, in the same
+    /// order as `rows`.
+    pub(crate) fn surface_bands(&mut self, rows: &[Range<u32>]) -> Vec<Surface<'_>> {
+        let width = self.width;
+        let view = self.view;
+        let planes = &self.planes;
+        let mut rgb_rest: &mut [f32] = &mut self.rgb;
+        let mut covered_rest: &mut [bool] = &mut self.covered;
+        let mut out = Vec::with_capacity(rows.len());
+        for range in rows {
+            // The surface is interleaved RGB and one flag a pixel, so the two
+            // slices a band holds are three times and one times a row. Every
+            // other split in this crate differs by that same factor and nothing
+            // else, and getting it wrong is a stride bug rather than a wrong
+            // answer — it walks off the end of the band.
+            let pixels = range.len() as usize * width as usize;
+            let (rgb, tail) = rgb_rest.split_at_mut(pixels * 3);
+            let (covered, tail_covered) = covered_rest.split_at_mut(pixels);
+            out.push(Surface {
+                rgb,
+                covered,
+                planes,
+                view,
+                width,
+            });
+            rgb_rest = tail;
+            covered_rest = tail_covered;
         }
+        out
     }
 
     /// Forget every cover, leaving the samples for the next draw to overwrite.
@@ -614,18 +755,94 @@ impl Placed {
     pub fn run(&self, y: u32) -> Option<Run> {
         let width = self.width as usize;
         let row = &self.covered[y as usize * width..(y as usize + 1) * width];
-        let first = row.iter().position(|c| *c)? as u32;
-        let last = row.iter().rposition(|c| *c)? as u32;
-        Some(Run {
-            y,
-            x: first,
-            pixels: last - first + 1,
-        })
+        run_of(row, y)
     }
 
     /// Every covered row's run, in ascending `y`.
     pub fn runs(&self) -> impl Iterator<Item = Run> + '_ {
         (0..self.height).filter_map(move |y| self.run(y))
+    }
+}
+
+/// The first and last covered column of one row, and nothing else.
+///
+/// **One definition, two callers.** A whole canvas asks about row `y`; a row band
+/// asks about its own `y` minus where the band starts. The shape of the answer —
+/// first covered column, last covered column, and the gap between them being
+/// covered — is the same question either way, and a second scan written beside
+/// this one would be a second opinion about where a rotation's edge is.
+fn run_of(row: &[bool], y: u32) -> Option<Run> {
+    let first = row.iter().position(|c| *c)? as u32;
+    let last = row.iter().rposition(|c| *c)? as u32;
+    Some(Run {
+        y,
+        x: first,
+        pixels: last - first + 1,
+    })
+}
+
+/// One band of rows of a [`Placed`] surface: where a worker writes, and the
+/// picture it reads.
+///
+/// **The asymmetry is the design.** `rgb` and `covered` are this band's rows and
+/// nothing else, so an index into them is band-local and no two bands can name
+/// the same element. The planes are the **whole** picture and are shared, because
+/// a canvas row's samples land anywhere in the picture: a zoomed band's first row
+/// reads the source rows that belong to every other band. The picture is read, the
+/// canvas is written, and only one of the two can be split — which is why a band is
+/// not a private frame and why the memory a band costs is a slice, not a copy.
+pub struct Surface<'a> {
+    /// Working-space RGB, interleaved, for this band's rows.
+    pub rgb: &'a mut [f32],
+    /// Which of this band's canvas pixels the layer covers.
+    pub covered: &'a mut [bool],
+    /// The three channels of the whole picture, read-only.
+    pub planes: &'a [Vec<f32>; 3],
+    /// The canvas as a whole — the region clamps against this, not against the
+    /// band, or a band at the edge would clamp against its own width.
+    pub view: (u32, u32),
+    /// A row's worth of the two slices above.
+    pub width: u32,
+}
+
+impl Surface<'_> {
+    /// Does this band cover every one of its pixels?
+    ///
+    /// Decided per band rather than per canvas, and the pixels are the same
+    /// either way: a band that covers all of its rows has every one of those
+    /// rows' runs spanning the full width, so compositing it as one slice and
+    /// compositing it run by run write the same values in the same order. A
+    /// canvas that is fully covered in one band and not in another takes the run
+    /// path for the band that has a hole and the whole-band path for the one that
+    /// does not, and lands on the same frame as the single decision would.
+    pub fn fully_covered(&self) -> bool {
+        self.covered.iter().all(|c| *c)
+    }
+
+    /// This band's covered rows, as runs **relative to the band**, so a
+    /// `Run::offset` here indexes `rgb` and the caller's canvas band alike.
+    pub fn runs(&self, rows: Range<u32>) -> impl Iterator<Item = Run> + '_ {
+        let width = self.width as usize;
+        let start = rows.start;
+        rows.filter_map(move |y| {
+            let at = (y as usize - start as usize) * width;
+            run_of(&self.covered[at..at + width], y - start)
+        })
+    }
+}
+
+/// Interleaved working RGB into three planes, for the `pixels` in hand.
+///
+/// Both sides are the same band: `layer` holds the band's interleaved triples and
+/// each plane holds the band's samples, so the index into one is the index into
+/// the others. A whole picture is the same call with `pixels` set to all of them,
+/// which is why there is one implementation rather than a whole-picture one beside
+/// a banded one.
+pub(crate) fn transpose_rows(layer: &[f32], planes: [&mut [f32]; 3], pixels: usize) {
+    for (index, triple) in layer.chunks_exact(3).take(pixels).enumerate() {
+        planes[0][index] = triple[0];
+        planes[1][index] = triple[1];
+        planes[2][index] = triple[2];
     }
 }
 
@@ -1090,7 +1307,8 @@ impl Sampler {
         if self.kernel_y == Kernel::Bilinear {
             let at = self.bilinear_position(ix, iy, width, height);
             let low_sample = self.fetch_bilinear(&at, row(at.low));
-            return low_sample + (self.fetch_bilinear(&at, row(at.high)) - low_sample) * at.fraction;
+            return low_sample
+                + (self.fetch_bilinear(&at, row(at.high)) - low_sample) * at.fraction;
         }
 
         let across = |slice: &[f32]| match self.kernel_x {

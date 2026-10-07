@@ -30,17 +30,18 @@ use std::path::{Path, PathBuf};
 
 use film_ir::Frame;
 
-use crate::blend;
-use crate::captions::rasteriser::{Rasteriser, Window as CaptionWindow};
+use crate::blend::{self, Paint};
 use crate::captions;
-use crate::decode::{DecodeConfig, Decoder};
+use crate::captions::rasteriser::{Rasteriser, Window as CaptionWindow};
+use crate::decode::{DecodeConfig, Decoder, RawFrame};
 use crate::encode::{EncodeSpec, Encoder};
-use crate::geom::{Placed, TransformTrack};
-use crate::grade::Grade;
+use crate::geom::{self, Placed, Transform, TransformTrack};
+use crate::grade::{Grade, Setting};
 use crate::ledger::{FrameLedger, SourceTracker};
-use crate::plan::Plan;
+use crate::parallel::Threads;
+use crate::plan::{Plan, SourceColour};
 use crate::schedule::Active;
-use crate::{Canvas, ExecError, View};
+use crate::{Canvas, ExecError, View, Working};
 
 /// A compiled film, plus everything the pull loop needs to run it.
 ///
@@ -54,6 +55,8 @@ pub struct Renderer {
     root: PathBuf,
     view: View,
     decode: DecodeConfig,
+    /// How many workers composite one frame's pixels. See [`crate::parallel`].
+    threads: Threads,
     schedule: crate::schedule::Schedule,
     /// How many subprocesses this renderer has opened over its lifetime. One per
     /// layer activation, so a preview that starts mid-film opens only the decoders
@@ -71,9 +74,29 @@ impl Renderer {
             root: root.to_path_buf(),
             view,
             decode,
+            threads: Threads::default(),
             schedule,
             decoders_opened: 0,
         }
+    }
+
+    /// Composite this film's frames on `threads` workers.
+    ///
+    /// The default is whatever this machine can run at once, and
+    /// [`Threads::one`] is the sequential path: the same arithmetic, the same
+    /// pixels, no thread. **The pixels do not depend on this.** A frame is split
+    /// by row band, a row is computed from that row alone, and so a frame drawn
+    /// on twenty workers and a frame drawn on one are the same frame — which is a
+    /// claim with a test behind it rather than a promise, because the alternative
+    /// would be a render whose output depended on the core count.
+    pub fn with_threads(mut self, threads: Threads) -> Renderer {
+        self.threads = threads;
+        self
+    }
+
+    /// The worker count this renderer composites with.
+    pub fn threads(&self) -> Threads {
+        self.threads
     }
 
     pub fn plan(&self) -> &Plan {
@@ -105,6 +128,7 @@ impl Renderer {
             root: self.root.clone(),
             view,
             decode: self.decode.clone(),
+            threads: self.threads,
             schedule: self.schedule.clone(),
             decoders_opened: 0,
         }
@@ -122,6 +146,7 @@ impl Renderer {
             root: self.root.clone(),
             view: self.view.clone(),
             decode: self.decode.clone(),
+            threads: self.threads,
             schedule: self.schedule.clone(),
             decoders_opened: 0,
         }
@@ -331,10 +356,6 @@ impl Frames<'_> {
             };
             let frame = decoder.frame_at(source)?;
 
-            self.scratch.clear();
-            self.scratch.resize(canvas.pixels() * 3, 0.0);
-            crate::decode::to_working(frame, layer.colour, working, &mut self.scratch);
-
             // Geometry, then grading, then compositing. The order is stated once
             // and in [`crate::geom`] and [`crate::grade`]; what belongs here is only
             // the arithmetic of it. Resampling first means a non-linear grade sees
@@ -346,39 +367,32 @@ impl Frames<'_> {
                 .entry(layer_index)
                 .or_insert_with(|| layer.geometry.clone())
                 .at(local, (width, height), self.renderer.view.scale);
-            let drawn = transform.draw(&mut self.placed, &self.scratch, (width, height));
-
             let setting = self
                 .grades
                 .entry(layer_index)
                 .or_insert_with(|| layer.grade.clone())
                 .at(local);
-            setting.apply_covered(&mut self.placed.rgb, &self.placed.covered);
 
-            // Compositing is `blend`'s arithmetic, called once over the whole
-            // canvas when the layer covers all of it and once per covered row when
-            // it does not. The runs are geometry's answer and the arithmetic is
-            // blend's, so a rotation's vacated corner is left showing the layer
-            // beneath under *every* blend mode rather than being flattened to the
-            // layer's own value first — which for a multiply or a screen would be a
-            // visible darkening or lightening of a pixel this layer never touched.
-            if drawn.covered == 0 {
-                continue;
-            }
-            if self.placed.is_fully_covered() {
-                blend::paint_into(&mut canvas.rgb, &self.placed.rgb, working, paint);
-            } else {
-                for run in self.placed.runs() {
-                    let start = run.offset(width);
-                    let end = start + run.floats();
-                    blend::paint_into(
-                        &mut canvas.rgb[start..end],
-                        &self.placed.rgb[start..end],
-                        working,
-                        paint,
-                    );
-                }
-            }
+            // Everything this layer does to a pixel, from the decoded picture to
+            // the canvas, in one call. It is a call and not a method because
+            // `frame` still borrows the decoder out of `self.decoders` while the
+            // three buffers it writes are fields of `self` — and because one
+            // function that owns the whole per-pixel chain is the thing that keeps
+            // a worker's arithmetic and the single-threaded arithmetic the same
+            // code rather than two implementations of one description.
+            Self::composite_layer(
+                self.renderer.threads,
+                frame,
+                layer.colour,
+                working,
+                &transform,
+                &setting,
+                paint,
+                (width, height),
+                &mut self.scratch,
+                &mut self.placed,
+                &mut canvas.rgb,
+            );
         }
         // Captions last, and always: a caption is over the picture under every
         // z, so compositing one before a layer would let that layer paint over
@@ -386,9 +400,139 @@ impl Frames<'_> {
         // frame, not by position in a stream, so this is the frame loop's clock
         // and not a second schedule.
         if let Some(raster) = self.captions.as_mut() {
-            raster.overlay_at(timeline)?.composite_onto(&mut canvas, working)?;
+            raster
+                .overlay_at(timeline)?
+                .composite_onto(&mut canvas, working)?;
         }
         Ok(canvas)
+    }
+
+    /// One layer's whole contribution to one frame, on `threads` workers.
+    ///
+    /// **Two phases, two scopes, and the join between them is the end of the
+    /// first.** Phase one reads the decoded picture and writes the transposed
+    /// planes; phase two reads those planes and writes the canvas. The order is
+    /// forced — a canvas row's samples land anywhere in the picture, so no band
+    /// may sample before every band has finished transposing — and it is forced
+    /// by scope rather than by a barrier, because the two phases need the same
+    /// `Placed` borrowed two different ways: the first mutably, into the planes,
+    /// the second mutably into the surface while reading those planes. Those two
+    /// sets of bands cannot coexist, and the end of a scope is exactly the point
+    /// at which the first set is dropped. It is also the point at which no worker
+    /// is running, which is the same property a failed frame needs.
+    ///
+    /// With `threads` at one, or with a canvas too short to be worth a thread,
+    /// both phases are one band and both scopes are this thread: the same
+    /// arithmetic, the same pixels, and no thread created.
+    ///
+    /// **What is not here.** No worker holds a frame. Every band is a slice of
+    /// the caller's own buffers, so the worker count costs no memory, and no two
+    /// bands write the same byte, so it costs no determinism either.
+    ///
+    /// Compositing is `blend`'s arithmetic, called over a whole covered band and
+    /// over a covered run where the band has a hole, so a rotation's vacated
+    /// corner is left showing the layer beneath under *every* blend mode rather
+    /// than being flattened to the layer's own value first — which for a multiply
+    /// or a screen would be a visible darkening or lightening of a pixel this
+    /// layer never touched.
+    #[allow(clippy::too_many_arguments)]
+    fn composite_layer(
+        threads: Threads,
+        frame: &RawFrame,
+        colour: SourceColour,
+        working: Working,
+        transform: &Transform,
+        setting: &Setting,
+        paint: Paint,
+        picture: (u32, u32),
+        scratch: &mut Vec<f32>,
+        placed: &mut Placed,
+        canvas: &mut [f32],
+    ) {
+        let (width, height) = picture;
+        let Some(draw) = transform.resolve(picture, placed.view()) else {
+            // A crop window holding nothing of the picture. The sequential path
+            // reached the same place through `drawn.covered == 0`, before it
+            // graded or composited anything.
+            return;
+        };
+
+        // ---------------------------------------------------------------
+        // Phase one: the read boundary, and the transpose into the planes.
+        //
+        // Both walk the picture's own rows, contiguously, and each writes only
+        // its own band of its own two buffers. The plane sizing is here and not
+        // inside a band because a resize is not a per-row decision.
+        // ---------------------------------------------------------------
+        scratch.clear();
+        scratch.resize((width as usize) * (height as usize) * 3, 0.0);
+        placed.prepare_planes(picture);
+
+        let picture_rows = threads.rows(picture.1);
+        // Three floats a pixel, because the scratch is interleaved and the
+        // planes are not: a row of one is `width * 3` and a row of the other is
+        // `width`. The two splits differ by exactly that factor and by nothing
+        // else.
+        let read = crate::parallel::split_rows(&mut *scratch, &picture_rows, picture.0 * 3);
+        let planes = placed.plane_bands(&picture_rows, picture.0);
+        let phase_one = read
+            .into_iter()
+            .zip(planes)
+            .zip(picture_rows)
+            .collect::<Vec<_>>();
+        crate::parallel::map_bands(phase_one, |((mut scratch, planes), rows)| {
+            // The picture is read by every band and written by none, so a band
+            // takes the rows it was given rather than being handed a slice of
+            // them: the read side has nothing that needs to be exclusive.
+            let first = rows.start as usize * width as usize;
+            let pixels = rows.len() as usize * width as usize;
+            crate::decode::to_working_planes(
+                &frame.y[first..first + pixels],
+                &frame.u[first..first + pixels],
+                &frame.v[first..first + pixels],
+                colour,
+                working,
+                &mut scratch,
+                pixels,
+            );
+            geom::transpose_rows(&scratch, planes, pixels);
+        });
+
+        // ---------------------------------------------------------------
+        // Phase two: the resample, the grade, and the composite.
+        // ---------------------------------------------------------------
+        let canvas_rows = threads.rows(height);
+        let surfaces = placed.surface_bands(&canvas_rows);
+        let target = crate::parallel::split_rows(canvas, &canvas_rows, width * 3);
+        let phase_two = surfaces
+            .into_iter()
+            .zip(canvas_rows)
+            .zip(target)
+            .collect::<Vec<_>>();
+        crate::parallel::map_bands(phase_two, |((mut surface, rows), canvas)| {
+            let covered = draw.rows(&mut surface, &rows);
+            if covered == 0 {
+                // A band this layer does not reach is graded nowhere and
+                // composited nowhere, which is where the sequential path
+                // stopped on `drawn.covered == 0`.
+                return;
+            }
+            setting.apply_covered(&mut *surface.rgb, &surface.covered);
+            if surface.fully_covered() {
+                blend::paint_into(&mut *canvas, &*surface.rgb, working, paint);
+            } else {
+                for run in surface.runs(rows) {
+                    let start = run.offset(width);
+                    let end = start + run.floats();
+                    blend::paint_into(
+                        &mut canvas[start..end],
+                        &surface.rgb[start..end],
+                        working,
+                        paint,
+                    );
+                }
+            }
+        });
     }
 
     /// Close the decoders of layers that have left the screen.

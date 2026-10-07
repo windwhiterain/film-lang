@@ -260,7 +260,9 @@ fn tokens(s: &str) -> usize {
     let mut count = 0;
     let mut in_token = false;
     for c in s.chars() {
-        if c.is_whitespace() || matches!(c, '(' | ')' | ',' | '+' | '-' | '*' | '/' | '<' | '>' | '!') {
+        if c.is_whitespace()
+            || matches!(c, '(' | ')' | ',' | '+' | '-' | '*' | '/' | '<' | '>' | '!')
+        {
             in_token = false;
         } else if !in_token {
             count += 1;
@@ -350,7 +352,11 @@ pub fn expression(curve: &Curve, var: &str, length: Frame) -> Option<Expr> {
                 );
             }
             if keys[0].at.0 > 0 {
-                e = format!("if(lt({var},{}),{},{e})", frame_literal(keys[0].at), literal(keys[0].value));
+                e = format!(
+                    "if(lt({var},{}),{},{e})",
+                    frame_literal(keys[0].at),
+                    literal(keys[0].value)
+                );
             }
             e
         }
@@ -370,7 +376,11 @@ pub fn expression(curve: &Curve, var: &str, length: Frame) -> Option<Expr> {
                 e = format!("if(lt({var},{}),{ramp},{e})", frame_literal(k1.at));
             }
             if keys[0].at.0 > 0 {
-                e = format!("if(lt({var},{}),{},{e})", frame_literal(keys[0].at), literal(keys[0].value));
+                e = format!(
+                    "if(lt({var},{}),{},{e})",
+                    frame_literal(keys[0].at),
+                    literal(keys[0].value)
+                );
             }
             e
         }

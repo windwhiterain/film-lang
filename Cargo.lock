@@ -159,6 +159,7 @@ name = "film-exec"
 version = "0.1.0"
 dependencies = [
  "film-ir",
+ "film-media",
  "film-render",
  "serde",
  "serde_json",

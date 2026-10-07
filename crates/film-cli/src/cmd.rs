@@ -2592,10 +2592,7 @@ mod tests {
             .asset("a1")
             .and_then(|x| x.rights.as_ref())
             .expect("rights must be present in the file on disk");
-        assert_eq!(
-            rights.source.as_deref(),
-            Some("https://example.com/cliff")
-        );
+        assert_eq!(rights.source.as_deref(), Some("https://example.com/cliff"));
         assert_eq!(rights.license.as_deref(), Some("CC-BY-4.0"));
         assert_eq!(rights.attribution.as_deref(), Some("A. Director"));
         assert_eq!(rights.note.as_deref(), Some("frames 0-240"));

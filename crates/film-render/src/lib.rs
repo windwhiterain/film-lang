@@ -1,4 +1,4 @@
-﻿//! `film-render` — compiling a Film into a deterministic FFmpeg invocation.
+//! `film-render` — compiling a Film into a deterministic FFmpeg invocation.
 //!
 //! An agent produces IR; this crate turns IR into arguments and runs them. The
 //! translation is pure and total: same IR plus same ffmpeg build gives the same
@@ -66,6 +66,6 @@ pub use animate::{
     rebase, union_spans,
 };
 pub use graph::{
-    PEAK_BUDGET_MB, RenderPlan, RenderReport, Segment, chains_per_pass, escape_filter_path,
-    predicted_peak_mb, plan, render,
+    PEAK_BUDGET_MB, RenderPlan, RenderReport, Segment, chains_per_pass, escape_filter_path, plan,
+    predicted_peak_mb, render,
 };

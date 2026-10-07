@@ -102,13 +102,13 @@
 //!   opinion about what a layer weighs.
 
 use film_ir::{Curve, Frame, Timebase};
-use film_render::colour::{area_sample, bilinear_sample, kernel_for, Kernel};
+use film_render::colour::{Kernel, area_sample, bilinear_sample, kernel_for};
 use film_render::numeric::{self, Finish};
 use serde::{Deserialize, Serialize};
 
+use crate::Scale as ViewScale;
 use crate::plan::Rect;
 use crate::property::Property;
-use crate::Scale as ViewScale;
 
 /// A point in pixel coordinates. Point, not sample: pixel *i* covers
 /// `[i, i + 1)` and its centre is `i + 0.5`.

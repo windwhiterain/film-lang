@@ -14,11 +14,11 @@
 
 mod support;
 
+use film_exec::Scale;
 use film_exec::geom::{Placed, Point, TransformTrack};
-use film_exec::grade::{self, kelvin_gains, Grade, Setting};
+use film_exec::grade::{self, Grade, Setting, kelvin_gains};
 use film_exec::plan::Plan;
 use film_exec::property::Property;
-use film_exec::Scale;
 use film_ir::{Curve, Film, Filter, Frame, Interp, KeyValue, Motion, Timebase, TrackKind};
 use support::{clip, film_one_asset, fps, track};
 

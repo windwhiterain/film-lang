@@ -35,8 +35,8 @@ use std::ops::Range;
 use film_ir::{Curve, Fps, Frame, Interp};
 use serde::{Deserialize, Serialize};
 
-use crate::plan::{Plan, SpeedSpec};
 use crate::ExecError;
+use crate::plan::{Plan, SpeedSpec};
 
 /// The denominator every planned speed is expressed over.
 ///

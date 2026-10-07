@@ -23,3 +23,14 @@ film-render = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+# Dev only, and the reason is the test rather than the code. The loudness
+# agreement test has to compare against the measurement the `loudness` gate
+# actually makes, which is `film_media::detect::measure_loudness` and its
+# `ebur128` parser. Re-implementing that parser in a test would make the
+# agreement claim a statement about two copies of a parser rather than about two
+# measurements. `film-media` depends only on `film-ir`, so this is a dev-only
+# edge and SPEC §5.1's `cli -> {exec, gate, media} -> ir` production graph is
+# untouched.
+[dev-dependencies]
+film-media = { workspace = true }

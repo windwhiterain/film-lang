@@ -14,6 +14,7 @@
 
 use crate::RenderError;
 use crate::captions::write_ass;
+use crate::numeric::{Finish, atempo_stages, canvas, delay_millis, even_pixel, frame_timebase};
 use film_ir::{
     Asset, CaptionBody, Clip, Film, Filter, Fps, Frame, TrackKind, Transition, validate,
 };
@@ -69,56 +70,28 @@ pub enum Lowering {
     Expression,
 }
 
-/// How a frame is put back onto the output canvas.
+/// How a frame is put back onto the output canvas, spelled out as filters.
 ///
-/// One definition, used both by the per-frame lowering (which picks one per
-/// span) and by the expression lowering (which emits the same filter text for a
-/// whole run). They are the same set of filters written the same way, so the two
-/// paths cannot drift: a run whose finish is [`Self::Crop`] emits the identical
-/// `crop` the span version would have.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Finish {
-    /// Aspect-preserving fit, then pad. Also the finish for anything that has
-    /// changed the frame's own size — a rotation re-grows the frame, and a fit
-    /// placed anywhere but last is undone by it.
-    Fit,
-    /// The scaled frame overflows the canvas: keep the magnified middle.
-    Crop,
-    /// The scaled frame is smaller than the canvas: centre it on black.
-    Pad,
-    /// One axis over, one under. Only the aspect-preserving fit satisfies both,
-    /// and it letterboxes on whichever axis is short.
-    Aspect,
-}
-
-impl Finish {
-    /// Which finish a frame of this size needs.
-    fn of_scaled(w: u32, h: u32, sw: u32, sh: u32) -> Finish {
-        if sw >= w && sh >= h {
-            Finish::Crop
-        } else if sw <= w && sh <= h {
-            Finish::Pad
-        } else {
-            Finish::Aspect
+/// The *choice* of finish is [`Finish::of_scaled`] in [`crate::numeric`], which
+/// knows nothing about this spelling. Only the spelling lives here, which is
+/// what lets both lowerings share one definition: the per-frame path and the
+/// expression path call the same function with the same four numbers, so a run
+/// whose finish is [`Finish::Crop`] emits the identical `crop` the span version
+/// would have.
+fn finish_chain(finish: Finish, w: u32, h: u32) -> String {
+    match finish {
+        Finish::Fit => format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,\
+             pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p"
+        ),
+        Finish::Crop => format!("crop={w}:{h},setsar=1"),
+        Finish::Pad => {
+            format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
         }
-    }
-
-    /// The filters, spelled out.
-    fn chain(self, w: u32, h: u32) -> String {
-        match self {
-            Finish::Fit => format!(
-                "scale={w}:{h}:force_original_aspect_ratio=decrease,\
-                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p"
-            ),
-            Finish::Crop => format!("crop={w}:{h},setsar=1"),
-            Finish::Pad => {
-                format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
-            }
-            Finish::Aspect => format!(
-                "scale={w}:{h}:force_original_aspect_ratio=decrease,\
-                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"
-            ),
-        }
+        Finish::Aspect => format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,\
+             pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"
+        ),
     }
 }
 
@@ -339,44 +312,19 @@ fn speed_chain(speed: f64) -> String {
 
 /// The sound-side time scaling for a clip running at `speed`.
 ///
-/// `atempo` is only defined over `[0.5, 2.0]`; a rate outside that range is
-/// rejected by ffmpeg rather than clamped, so a 4x clip needs two stages. The
-/// stages multiply to the target, and each stays inside the legal window.
+/// The staging arithmetic is [`atempo_stages`], which knows nothing about how a
+/// stage is spelled; only the spelling is here.
 ///
 /// Chained `atempo` is not sample-exact — measured drift against the picture is
 /// about 11ms at 4.0x, under a frame at 24fps but not zero. That is a property
 /// of time-stretching, not of this implementation, and SPEC records it as a
 /// known cost rather than pretending it away.
 fn atempo_chain(speed: f64) -> String {
-    const LIMIT: f64 = 2.0;
-    let mut stages: Vec<f64> = Vec::new();
-    let mut remaining = speed;
-    while remaining > LIMIT + 1e-9 {
-        stages.push(LIMIT);
-        remaining /= LIMIT;
-    }
-    while remaining < 1.0 / LIMIT - 1e-9 {
-        stages.push(1.0 / LIMIT);
-        remaining *= LIMIT;
-    }
-    stages.push(remaining);
-    stages
+    atempo_stages(speed)
         .iter()
         .map(|s| format!("atempo={s:.9}"))
         .collect::<Vec<_>>()
         .join(",")
-}
-
-/// The film's frame rate as an ffmpeg timebase, spelled exactly.
-///
-/// `settb` counts ticks per second, so 24fps is `1/24` and 23.976 is
-/// `1001/24000` -- both exact integers, and both frame-aligned, which `AVTB`
-/// (`1/1000000`, what `concat` hands on) is not. Writing the rational rather
-/// than a decimal is what keeps a settled timestamp on a frame boundary, so
-/// settling changes the clock a filter reads and not where any frame lands
-/// (SPEC C1).
-fn frame_timebase(fps: Fps) -> String {
-    format!("{}/{}", fps.den, fps.num)
 }
 
 struct Built {
@@ -516,41 +464,6 @@ fn achain_silence(parts: &mut Vec<String>, seconds: f64, label: &str) {
     ));
 }
 
-/// Where a clip sits on the programme, in whole milliseconds of `adelay`.
-///
-/// `adelay` is the one filter on the sound side whose argument is a wall-clock
-/// quantity rather than a frame count, so a conversion is unavoidable -- and
-/// SPEC C1 says it happens on integers. The arithmetic below is `i64`
-/// throughout and rounded to the nearest millisecond, so the same IR always
-/// spells the same number: no `f64` anywhere on the path, and nothing that
-/// could round differently on another machine.
-///
-/// Rounding rather than truncating matters only off the 24fps grid, where one
-/// frame is 41.7ms and truncation would bias the clip half a millisecond early.
-/// Either way the result is far under a frame.
-fn delay_millis(frames: i64, fps: Fps) -> u64 {
-    if frames <= 0 {
-        return 0;
-    }
-    let num = fps.num as i64;
-    let den = fps.den as i64;
-    // Round half up: `(scaled + num/2) / num` is exact wherever the rate
-    // divides evenly and within half a millisecond everywhere else.
-    let scaled = frames * 1000 * den;
-    ((scaled + num / 2) / num).max(0) as u64
-}
-
-/// The output canvas, as the integers every filter in a span is allowed to name.
-///
-/// yuv420p carries chroma at half resolution, so every encoder here rejects an
-/// odd frame. The dimensions come from the document and are even-ized once, in
-/// one place: a span's geometry is then decided at plan time from the IR alone,
-/// never from a filter's own arithmetic, which is what makes two runs of the
-/// same film produce the same bytes (C3).
-fn canvas(w: u32, h: u32) -> (u32, u32) {
-    ((w & !1).max(2), (h & !1).max(2))
-}
-
 /// Put a frame back onto the output canvas, preserving what it shows.
 ///
 /// This is the finish for a motion that *reframes* — a crop window or a
@@ -570,35 +483,15 @@ fn fit_to_frame(w: u32, h: u32) -> String {
 /// Put a *scaled* frame back onto the output canvas at exactly `w` x `h`.
 ///
 /// `sw` x `sh` is the scaled size, rounded here with the same rule ffmpeg uses,
-/// so the choice below is made from the sizes ffmpeg will really produce. Each
-/// arm is safe on its own — a `pad` on a frame that is too large fails with
-/// "Invalid too big", which is the failure this whole function exists to keep
-/// out of the render.
+/// so the choice is made from the sizes ffmpeg will really produce. Each arm is
+/// safe on its own — a `pad` on a frame that is too large fails with "Invalid
+/// too big", which is the failure this whole function exists to keep out of the
+/// render.
 ///
-/// The interesting arm is the first, and choosing it is what makes a zoom
-/// visible at all. A uniform zoom does not change the aspect ratio, so
-/// refitting its result with `force_original_aspect_ratio` is the identity and
-/// undoes the zoom exactly. Measured on a bar pattern, 1.0 -> 1.5: refitting
-/// put the bars back at x=80 and x=240, the untransformed positions, leaving
-/// only resampling blur as evidence that anything happened. Cropping the
-/// overflow instead moved them to 140 and 340 — spacing 160 -> 200, exactly
-/// 1.25x. So a push-in crops, and only a pull-back pads: when the frame is
-/// smaller than the canvas there is no picture outside it to reveal, and
-/// centring it on black is the honest result rather than a silent magnification
-/// of the wrong thing.
+/// Which arm, and why the first one is the interesting one, is
+/// [`Finish::of_scaled`]'s reasoning and is not repeated here.
 fn fit_scaled_to_canvas(w: u32, h: u32, sw: u32, sh: u32) -> String {
-    // One definition, shared with the expression lowering. The interesting arm is
-    // the first, and choosing it is what makes a zoom visible at all. A uniform
-    // zoom does not change the aspect ratio, so refitting its result with
-    // `force_original_aspect_ratio` is the identity and undoes the zoom exactly.
-    // Measured on a bar pattern, 1.0 -> 1.5: refitting put the bars back at x=80
-    // and x=240, the untransformed positions, leaving only resampling blur as
-    // evidence that anything happened. Cropping the overflow instead moved them
-    // to 140 and 340 — spacing 160 -> 200, exactly 1.25x. So a push-in crops,
-    // and only a pull-back pads: when the frame is smaller than the canvas there
-    // is no picture outside it to reveal, and centring it on black is the honest
-    // result rather than a silent magnification of the wrong thing.
-    Finish::of_scaled(w, h, sw, sh).chain(w, h)
+    finish_chain(Finish::of_scaled(w, h, sw, sh), w, h)
 }
 
 /// The `Motion` filter a clip carries, if any.
@@ -607,15 +500,6 @@ fn motion_of(clip: &Clip) -> Option<&film_ir::Motion> {
         Filter::Motion(m) => Some(m),
         _ => None,
     })
-}
-
-/// A crop dimension, even-ized the way `crop` needs it for 4:2:0.
-///
-/// `yuv420p` carries chroma at half resolution, so an odd crop dimension is
-/// rejected downstream. Rounding here rather than letting the encoder refuse the
-/// stream keeps the failure at plan time.
-fn even_pixel(v: f64) -> u32 {
-    ((v.round() as i64).max(2) & !1) as u32
 }
 
 /// The filter shape one frame of an animated clip is rendered through.
@@ -961,7 +845,7 @@ fn motion_chain_expr(
     }
     // The fit goes last, always. Anything placed after it re-grows the frame and
     // undoes it — the same defect one filter later.
-    pieces.push(shape.finish.chain(w, h));
+    pieces.push(finish_chain(shape.finish, w, h));
     if shape.finish != Finish::Fit {
         // `Finish::Fit` ends in `format=yuv420p` and the other two do not, which
         // is fine in the per-frame path because a multi-span clip is always

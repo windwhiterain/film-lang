@@ -50,10 +50,10 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 
 use film_ir::Frame;
-use film_render::colour::{Rgb, WorkingSpace, Yuv};
+use film_render::colour::{Rgb, Yuv};
 
 use crate::plan::{Layer, SourceColour};
-use crate::{Canvas, ExecError, tool_path};
+use crate::{Canvas, ExecError, Working, tool_path};
 
 /// The pixel format every decoder produces. Full chroma, 16-bit, planar.
 pub const PIX_FMT: &str = "yuv444p16le";
@@ -151,9 +151,10 @@ impl RawFrame {
 /// pinned by `film_render::colour`: divide out the range, apply the matrix, cross
 /// the working-space boundary. Nothing clamps — `Rgb` documents that an
 /// out-of-gamut value is real, and saturation belongs to the write boundary.
-pub fn to_working(frame: &RawFrame, colour: SourceColour, working: WorkingSpace, out: &mut [f32]) {
+pub fn to_working(frame: &RawFrame, colour: SourceColour, working: Working, out: &mut [f32]) {
     let matrix = colour.matrix();
     let range = colour.range();
+    let working = working.as_colour();
     for i in 0..frame.pixels() {
         let Rgb { r, g, b } = matrix.yuv_to_rgb(Yuv {
             y: range.decode_luma(frame.y_at(i)),
@@ -221,6 +222,12 @@ impl Decoder {
         let exe = tool_path("ffmpeg")?;
         let mut child = Command::new(&exe)
             .args(&args)
+            // The plan holds the asset path exactly as the IR spells it, so that a
+            // plan stays portable between machines and `--plan-only` never depends
+            // on a working directory. The root is therefore applied here, where
+            // the subprocess actually resolves it — a relative path means "relative
+            // to the project", and the project is this directory.
+            .current_dir(root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

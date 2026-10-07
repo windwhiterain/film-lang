@@ -171,7 +171,7 @@ impl Encoder {
 pub fn to_yuv444p16(canvas: &Canvas, spec: &EncodeSpec) -> Vec<u8> {
     let matrix = spec.output_matrix();
     let range = spec.output_range();
-    let working = canvas.working;
+    let working = canvas.working.as_colour();
     let count = canvas.pixels();
     let mut luma = Vec::with_capacity(count * 2);
     let mut cb_plane = Vec::with_capacity(count * 2);

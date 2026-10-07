@@ -254,6 +254,17 @@ pub fn probe_frame_count(path: &Path) -> u32 {
         })
 }
 
+/// FNV-1a over a byte slice, so a test can compare two large buffers without
+/// printing either of them when they disagree.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
 /// Skip a test when ffmpeg is not installed, rather than failing for the wrong
 /// reason. Returns the executable path.
 pub fn require_ffmpeg() -> Option<String> {

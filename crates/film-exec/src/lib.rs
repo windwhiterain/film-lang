@@ -67,7 +67,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use film_ir::Frame;
-use film_render::colour::{Rgb, WorkingSpace};
+use film_render::colour::Rgb;
 use film_render::numeric;
 use serde::{Deserialize, Serialize};
 
@@ -83,7 +83,7 @@ pub mod schedule;
 pub use decode::{DecodeConfig, Decoder};
 pub use encode::{EncodeSpec, Encoder};
 pub use ledger::{FrameLedger, LayerTiming, SourceTracker};
-pub use plan::{Layer, Plan, SpeedSpec};
+pub use plan::{Layer, Plan, SourceColour, SpeedSpec, Working};
 pub use render::{Frames, Renderer};
 pub use schedule::{Active, Schedule, Span};
 
@@ -270,7 +270,7 @@ pub struct View {
     pub scale: Scale,
     /// The domain the compositor's arithmetic happens in (SPEC §3). Declared,
     /// not detected: the same IR must render the same pixels on two machines.
-    pub working: WorkingSpace,
+    pub working: Working,
 }
 
 impl View {
@@ -280,12 +280,12 @@ impl View {
             width: canvas.0,
             height: canvas.1,
             scale: Scale::FULL,
-            working: WorkingSpace::Linear,
+            working: Working::Linear,
         }
     }
 
     /// A scaled view of the same canvas.
-    pub fn scaled(canvas: (u32, u32), scale: Scale, working: WorkingSpace) -> View {
+    pub fn scaled(canvas: (u32, u32), scale: Scale, working: Working) -> View {
         let (width, height) = scale.size(canvas);
         View {
             width,
@@ -305,17 +305,12 @@ impl View {
             width: self.width,
             height: self.height,
             scale: format!("{}/{}", self.scale.num, self.scale.den),
-            working: match self.working {
-                WorkingSpace::Linear => "linear",
-                WorkingSpace::GammaSrgb => "gamma_srgb",
-            }
-            .to_string(),
+            working: self.working.name().to_string(),
         }
     }
 }
 
-/// A serialisable statement of a view. `WorkingSpace` has no serde form of its
-/// own, so it is named rather than encoded.
+/// A serialisable statement of a view, for a report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewReport {
     pub width: u32,
@@ -340,7 +335,7 @@ pub struct Canvas {
     pub timeline: Frame,
     pub width: u32,
     pub height: u32,
-    pub working: WorkingSpace,
+    pub working: Working,
     pub rgb: Vec<f32>,
 }
 
@@ -352,7 +347,7 @@ impl Canvas {
     }
 
     /// The same, without needing a [`View`].
-    pub fn sized(width: u32, height: u32, working: WorkingSpace, timeline: Frame) -> Canvas {
+    pub fn sized(width: u32, height: u32, working: Working, timeline: Frame) -> Canvas {
         Canvas {
             timeline,
             width,
@@ -389,7 +384,9 @@ impl Canvas {
     pub fn rgb8(&self) -> Vec<u8> {
         self.rgb
             .iter()
-            .map(|v| film_render::colour::quantize_code(self.working.encode(*v) * 255.0))
+            .map(|v| {
+                film_render::colour::quantize_code(self.working.as_colour().encode(*v) * 255.0)
+            })
             .collect()
     }
 

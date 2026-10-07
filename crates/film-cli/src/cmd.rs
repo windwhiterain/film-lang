@@ -149,6 +149,24 @@ pub struct GateArgs {
     /// are an error: a silently ignored threshold is a gate that did not run.
     #[arg(long)]
     gate_config: Option<PathBuf>,
+    /// The timeline frame the file's first frame carries.
+    ///
+    /// A file is not the programme: `film-lang look draft` renders a range, and
+    /// the gates read positions from the start of the file they are given. Pass
+    /// the `frame_origin` that payload prints and every finding is reported in
+    /// programme time, with the arithmetic done here rather than by whoever
+    /// reads it.
+    ///
+    /// A whole number of frames, and nothing else. No timecode, no seconds: this
+    /// value's origin is a number another command just printed, and a second
+    /// syntax for a copied number is a second way to be quietly wrong. Time is
+    /// integer frames throughout the IR (SPEC C1).
+    //
+    // `allow_hyphen_values` is so that `--frame-origin -1` is read as a value and
+    // refused for being out of domain, rather than by clap as an unknown flag
+    // called `-1` — a refusal that names the thing that was typed wrong.
+    #[arg(long, value_name = "FRAMES", allow_hyphen_values = true)]
+    frame_origin: Option<i64>,
 }
 
 // ---------------------------------------------------------------- top level
@@ -797,11 +815,16 @@ fn merge_into(target: &mut serde_json::Value, patch: &serde_json::Value) -> Resu
 /// byte-for-byte what it was before config files existed. `--strict` is a
 /// switch rather than a value, so it can only turn the setting on; turning it
 /// off again is a job for the config file, which has both directions.
+///
+/// `frame_origin` is the one setting a config file cannot reach: it is a fact
+/// about the file on disk rather than a threshold anyone tunes, and a threshold
+/// file that carried it would be a place to get the same answer twice.
 fn gate_options(
     profile_name: &str,
     gate_config: Option<&Path>,
     only: Option<&str>,
     strict: bool,
+    frame_origin: Option<Frame>,
 ) -> Result<GateOptions, CliError> {
     let profile = profile_by_name(profile_name).ok_or_else(|| {
         CliError::usage(format!(
@@ -825,6 +848,19 @@ fn gate_options(
                 film_gate::GateConfig::FIELDS.join(", ")
             ))
         })?;
+    }
+
+    if let Some(origin) = frame_origin {
+        if origin.0 < 0 {
+            return Err(CliError::usage(format!(
+                "`--frame-origin {}` is before the first frame of the programme.\n\
+                 It is the timeline frame the gated file's *first* frame carries, so it \
+                 cannot be negative. A whole-film render is 0, and `film-lang look draft` \
+                 prints the number for a range.",
+                origin.0
+            )));
+        }
+        opts.frame_origin = origin;
     }
 
     if let Some(only) = only {
@@ -963,16 +999,17 @@ pub fn run(a: &RunArgs, fallback: &Path, out: &Out) -> Result<(), CliError> {
     }
 
     let profile_name = a.profile.clone().unwrap_or_else(|| "master".into());
-    // `run` renders `plan.delivery_range()`, which is the whole programme, so
-    // the file's first frame is timeline frame 0. A window render is not a
-    // `run` and must not borrow this answer.
-    let mut opts = gate_options(
+    let opts = gate_options(
         &profile_name,
         a.gate_config.as_deref(),
         a.only.as_deref(),
         false,
+        // `run` renders `plan.delivery_range()`, which is the whole programme, so
+        // the file's first frame is timeline frame 0. A window render is not a
+        // `run` and must not borrow this answer — which is why `run` has no
+        // `--frame-origin`: there is only one value it could ever be given.
+        Some(Frame(0)),
     )?;
-    opts.frame_origin = Frame(0);
 
     let g = film_gate::run(&film, &dest, &opts)?;
     let mut payload = g.to_json();
@@ -2429,12 +2466,14 @@ pub fn gate(a: &GateArgs, path: &Path, out: &Out) -> Result<(), CliError> {
         a.gate_config.as_deref(),
         a.only.as_deref(),
         a.strict,
+        a.frame_origin.map(Frame),
     )?;
-    // `GateOptions::frame_origin` stays at its `Frame(0)` default here: `gate`
-    // is handed a delivery render far more often than a window, and a window
-    // cannot be told apart from a whole film by looking at the file. The
-    // caller that renders a window has the origin in hand and must say so —
-    // guessing wrong yields timecodes that are well-formed and wrong.
+    // `--frame-origin` is the only way to say which window this file is, because
+    // `gate` is handed a path and a path cannot tell a window from a whole film.
+    // Absent, it stays at `Frame(0)`, which is right for the delivery render
+    // `gate` is handed far more often than anything else — and wrong, silently
+    // and by exactly the origin, for a window. So the caller that rendered one
+    // says so, and every finding in the report is then in programme time.
 
     let report = film_gate::run(&f, &dest, &opts)?;
     if report.passed() {

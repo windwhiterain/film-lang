@@ -182,7 +182,10 @@ pub fn track(clips: Vec<Clip>) -> Track {
 /// not a codec.
 pub fn make_solid(dir: &Path, name: &str, frames: u32, colour: &str) -> PathBuf {
     let path = dir.join(name);
-    let source = format!("color=c={colour}:s=64x64:r=24:d={:.6}", frames as f64 / 24.0);
+    let source = format!(
+        "color=c={colour}:s=64x64:r=24:d={:.6}",
+        frames as f64 / 24.0
+    );
     let status = Command::new(ffmpeg_path())
         .args([
             "-hide_banner",

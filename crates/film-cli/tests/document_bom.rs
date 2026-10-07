@@ -33,9 +33,7 @@
 
 mod support;
 
-use support::{
-    document_of, json_of, minimal_film, run, scratch, text_of, with_bom, write_bytes,
-};
+use support::{document_of, json_of, minimal_film, run, scratch, text_of, with_bom, write_bytes};
 
 /// The three commands between them cover both IR readers: `show` goes through
 /// `project::load`, and `check` / `run` go through `load_strict`.
@@ -76,7 +74,11 @@ fn a_patch_document_with_a_bom_is_applied() {
         "patch",
         patch.to_str().unwrap(),
     ]);
-    assert!(out.status.success(), "a BOM'd patch was rejected:\n{}", text_of(&out));
+    assert!(
+        out.status.success(),
+        "a BOM'd patch was rejected:\n{}",
+        text_of(&out)
+    );
     assert_eq!(
         json_of(&out)["applied"],
         serde_json::json!(["meta"]),
@@ -99,7 +101,11 @@ fn two_film_documents_with_a_bom_compare() {
     write_bytes(&b, &with_bom(&document_of(&other)));
 
     let out = run(&["diff", a.to_str().unwrap(), b.to_str().unwrap()]);
-    assert!(out.status.success(), "a BOM'd document was rejected:\n{}", text_of(&out));
+    assert!(
+        out.status.success(),
+        "a BOM'd document was rejected:\n{}",
+        text_of(&out)
+    );
 }
 
 /// The leniency is three bytes, not a general tidying-up. A document that is
@@ -163,8 +169,16 @@ fn a_document_without_a_bom_behaves_exactly_as_before() {
 
     let from_plain = run(&["--path", plain.to_str().unwrap(), "show"]);
     let from_padded = run(&["--path", padded.to_str().unwrap(), "show"]);
-    assert!(from_plain.status.success(), "plain:\n{}", text_of(&from_plain));
-    assert!(from_padded.status.success(), "padded:\n{}", text_of(&from_padded));
+    assert!(
+        from_plain.status.success(),
+        "plain:\n{}",
+        text_of(&from_plain)
+    );
+    assert!(
+        from_padded.status.success(),
+        "padded:\n{}",
+        text_of(&from_padded)
+    );
 
     assert_eq!(
         json_of(&from_plain),

@@ -104,11 +104,25 @@ fn window_film(dir: &std::path::Path) -> std::path::PathBuf {
 /// This is the round trip the command line is meant to support: `look draft`
 /// renders the window and names where it starts, and `gate` is then told that
 /// same number.
-fn draft(dir: &std::path::Path, film: &std::path::Path, name: &str, from: &str, to: &str) -> (std::path::PathBuf, i64) {
+fn draft(
+    dir: &std::path::Path,
+    film: &std::path::Path,
+    name: &str,
+    from: &str,
+    to: &str,
+) -> (std::path::PathBuf, i64) {
     let out = dir.join(name);
     let rendered = run(&[
-        "--path", s(film), "look", "draft",
-        "--from", from, "--to", to, "--out", s(&out),
+        "--path",
+        s(film),
+        "look",
+        "draft",
+        "--from",
+        from,
+        "--to",
+        to,
+        "--out",
+        s(&out),
     ]);
     assert!(
         rendered.status.success(),
@@ -122,7 +136,15 @@ fn draft(dir: &std::path::Path, film: &std::path::Path, name: &str, from: &str, 
 }
 
 fn gate(film: &std::path::Path, file: &std::path::Path, frame_origin: Option<&str>) -> Output {
-    let mut args = vec!["--path", s(film), "gate", "--output", s(file), "--only", "black_frame"];
+    let mut args = vec![
+        "--path",
+        s(film),
+        "gate",
+        "--output",
+        s(file),
+        "--only",
+        "black_frame",
+    ];
     if let Some(origin) = frame_origin {
         args.push("--frame-origin");
         args.push(origin);
@@ -149,7 +171,8 @@ fn a_window_gated_with_its_true_origin_names_the_frame_a_full_render_names() {
     let windowed = report_of(&gate(&film, &window, Some("12")));
 
     assert_eq!(
-        origin_in(&windowed), 12,
+        origin_in(&windowed),
+        12,
         "the report must name the window it was held to"
     );
     assert_eq!(
@@ -252,18 +275,29 @@ fn the_draft_payload_names_the_flag_instead_of_asking_the_reader_to_add_it() {
     let out = dir.join("window.mkv");
 
     let rendered = run(&[
-        "--path", s(&film), "look", "draft",
-        "--from", "12", "--to", "60", "--out", s(&out),
+        "--path",
+        s(&film),
+        "look",
+        "draft",
+        "--from",
+        "12",
+        "--to",
+        "60",
+        "--out",
+        s(&out),
     ]);
     assert!(rendered.status.success(), "{}", text_of(&rendered));
     let payload = json_of(&rendered);
 
     assert_eq!(
-        payload["frame_origin"], serde_json::json!(12),
+        payload["frame_origin"],
+        serde_json::json!(12),
         "the number the flag takes is the number this payload prints"
     );
 
-    let note = payload["note"].as_str().expect("the payload still carries a note");
+    let note = payload["note"]
+        .as_str()
+        .expect("the payload still carries a note");
     assert!(
         !note.contains("add `frame_origin`"),
         "the note still tells the reader to do the arithmetic the flag now does, \

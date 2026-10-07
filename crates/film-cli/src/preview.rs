@@ -276,9 +276,15 @@ pub fn draft(
         // The one number a consumer cannot derive, stated where it is read.
         "frame_origin": done.window.origin,
         "gateable": false,
-        "note": "this file starts at `frame_origin`, not at zero: the quality gates report \
-                 timecodes from the start of the file they are given, so add `frame_origin` to \
-                 any finding before quoting it as a timecode in the film",
+        // Stated as a fact and handed to a flag, not as arithmetic for the
+        // reader to do. The old note told the agent to add `frame_origin` to
+        // every finding, which was wrong whenever the reader forgot and worse
+        // than wrong once `--frame-origin` existed: it would have said to add
+        // an origin the gate had already accounted for.
+        "note": "this file starts at `frame_origin`, not at zero. If you gate it, pass \
+                 that number as `film-lang gate --frame-origin <frame_origin>`: the gates then \
+                 report timeline timecodes, and every finding already carries the origin, so do \
+                 not add it to them again.",
         "elapsed_ms": started.elapsed().as_millis() as u64,
     });
     payload["range"] = crate::plan_report::window_json(fps, &range);

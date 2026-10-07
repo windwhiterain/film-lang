@@ -18,8 +18,28 @@ pub fn root_of(project: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Read a document the user wrote, tolerating a leading UTF-8 BOM.
+///
+/// One reader for every file the CLI opens, because one reader tolerating a
+/// mark while another does not is worse than neither: it teaches the user that
+/// it works everywhere. It is also the only reader that may, since the leniency
+/// and the parsing have to agree about what a document is.
+///
+/// **Exactly one mark, and only as the very first character.** `serde_json`
+/// rejects one as `expected value at line 1 column 1`, which names neither the
+/// cause nor the fix, and a mark is what PowerShell's `Set-Content -Encoding
+/// UTF8`, `.NET`'s `File.WriteAllText` and several editors write without being
+/// asked — so refusing it fails a perfectly good document with a message
+/// pointing nowhere. Trimming anything else, whitespace included, would let a
+/// genuinely malformed document start passing for a reason that nobody reading
+/// this could reconstruct.
+pub fn read_document(path: &Path) -> std::io::Result<String> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+}
+
 pub fn load(project: &Path) -> Result<Film, CliError> {
-    let text = std::fs::read_to_string(project).map_err(|e| {
+    let text = read_document(project).map_err(|e| {
         CliError::Usage(format!(
             "cannot read `{}`: {e}\nCreate it first with `film-lang init <name>`.",
             project.display()

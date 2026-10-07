@@ -46,6 +46,28 @@ impl CliError {
     /// Carried in the JSON payload so an agent can tell "validation rejected
     /// the IR" apart from "the render was fine but a quality gate said no" —
     /// two failures that need opposite responses.
+    ///
+    /// # The vocabulary
+    ///
+    /// Closed set. `null` means the failure never reached a stage: bad
+    /// arguments, a file that is not there, a missing ffmpeg. Anything an
+    /// agent might act on carries the stage that produced it.
+    ///
+    /// | stage | command | what happened | the exit code |
+    /// |---|---|---|---|
+    /// | `validate` | `film-lang validate` | the IR has errors; nothing was rendered | 1 |
+    /// | `check` | `film-lang check` | same, with the projection | 1 |
+    /// | `run:check` | `film-lang run` | the IR has errors; stopped before planning | 1 |
+    /// | `run:render` | `film-lang run` | ffmpeg or the media failed; **no file was written** | 3 or 1 |
+    /// | `run:gate` | `film-lang run` | the render succeeded and a gate rejected it | 1 |
+    /// | `gate` | `film-lang gate` | a gate rejected an existing file | 1 |
+    ///
+    /// `run:render` is the row that used to be missing. It propagated with
+    /// `stage: null`, which made "the render never ran" indistinguishable from
+    /// "ffmpeg is not installed" — and the second is fixed by installing a
+    /// tool while the first is fixed by editing a film. The exit code still
+    /// comes from the underlying [`Self::code`], because `ToolMissing` is a
+    /// usage of the machine and a bad asset id is a fault in the document.
     pub fn stage(&self) -> Option<&'static str> {
         match self {
             Self::Reported(stage, _) => Some(stage),

@@ -98,11 +98,30 @@ the loudness of the part nobody rendered, and `av_drift` compares the durations
 of the file's own two streams. Both say so in their doc comments so the next
 reader does not go looking for a rebasing that is deliberately absent.
 
-## Open
+## Open — closed since
 
-`film-lang gate` has no way to receive the origin: `look draft` prints it, but
-the two are separate invocations with nothing carried between them, so the CLI
-gate stays at `Frame(0)` and a caller gating a window programmatically must set
-`GateOptions::frame_origin` itself. A `--frame-origin` option was outside the
-scope of this batch (SPEC §8 also lists `stage` missing `plan:`, likewise not
-done) and is left as a follow-up.
+Both items below were open when this record was written and are now landed on
+`rewrite/frame-compositor`.
+
+**`film-lang gate --frame-origin <n>`** exists, and `look draft`'s note no longer
+tells the reader to add the origin by hand — it names the flag and says the
+findings already carry it. Plain integer frames only, deliberately: the value
+originates as a number the previous command printed, and a second syntax for a
+copied number is a second way to be quietly wrong. `run` gets no flag, because a
+delivery render is `plan.delivery_range()` and the only possible value is 0.
+Pinned in `crates/film-cli/tests/gate_frame_origin.rs`, including the negative
+and non-integer cases, and mutation-verified: making a bad value fall back to
+`Frame(0)` turns the test red.
+
+**The `plan:` stage is not a gap.** This record inherited it from SPEC §8, and
+it is wrong. The standalone `plan` and `render` commands were deleted when the
+CLI was rewired onto `film-exec`, and `run --plan-only` replaced the former.
+There is no `plan` command to mark. The vocabulary is `run:check`, `run:render`
+and `run:gate`, documented on `CliError::stage()` in `crates/film-cli/src/out.rs`.
+
+**Still open, and it is a design question rather than a bug:**
+`look draft` marks its payload `"gateable": false`. Nothing enforces that —
+`gate` is a separate invocation with no state — so the marker is advisory. It
+was written when a windowed render *could not* be gated correctly. Now it can,
+so the marker arguably contradicts the note beside it. Making it true would mean
+carrying state between invocations, which is a larger decision than a flag.

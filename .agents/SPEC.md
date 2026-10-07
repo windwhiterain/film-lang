@@ -290,11 +290,11 @@ preview.rs  预览四形态
 
 | 缺陷 | 状态 |
 |---|---|
-| IR 无法指名 `order` / `opacity` / `blend` / 曝光 / 色温 / pivot | SPEC §4 的 jsonc 片段要变成真的 |
-| `Motion::curves()` 与类型脱节 → 属性逃过校验且 issue 无字段名 | 从生成的 schema 派生期望集,非手写清单 |
-| `film-lang gate` 收不到 `frame_origin`,`look draft` 用散文教 agent 手工加 | 补 `--frame-origin`,并改掉那段散文 |
-| BOM 开头的 IR 文件被 `project::load` 拒绝 | 启动每条命令的文件读不了,是更严重的一个 |
-| `Drawn::bbox` 与覆盖掩码不一致(bbox 说 16 像素,掩码写 12) | `geom` 归属待定,谁对谁错要证明 |
+| `film-lang gate` 收不到 `frame_origin`,`look draft` 用散文教 agent 手工加 | **已修**:`--frame-origin <n>`(只收整数帧),`look draft` 的 `note` 改为指名该标志并声明 finding 已含原点;`crates/film-cli/tests/gate_frame_origin.rs` |
+| BOM 开头的 IR 文件被 `project::load` 拒绝 | **已修**:四个读取点统一走一个只剥一个前导 `U+FEFF` 的 reader;因其他原因非法的文档仍被拒;`crates/film-cli/tests/document_bom.rs` |
+| IR 无法指名 `order` / `opacity` / `blend` / 曝光 / 色温 / pivot | 进行中,SPEC §4 的 jsonc 片段要变成真的 |
+| `Motion::curves()` 与类型脱节 → 属性逃过校验且 issue 无字段名 | 进行中,从生成的 schema 派生期望集,非手写清单 |
+| `Drawn::bbox` 与覆盖掩码不一致(bbox 说 16 像素,掩码写 12) | 进行中,`geom` 归属待定,谁对谁错要证明 |
 
 ### 8.4 仍未修(必须带走)
 

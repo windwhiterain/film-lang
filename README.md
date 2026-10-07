@@ -182,7 +182,7 @@ crates/
 cargo test
 ```
 
-511 个测试。设计原则：每个曾经出过的 bug 都要有一个回归测试钉住它。
+558 个测试。设计原则：每个曾经出过的 bug 都要有一个回归测试钉住它。
 下面这些是**现行内核**真正钉住的回归，每一个都是被实测找出来的，不是看代码看出来的：
 
 | 回归 | 现在由谁钉住 |
@@ -197,6 +197,13 @@ cargo test
 | 写出的文件必须正好是 plan 承诺的那些帧，一帧不多一帧不少 | `range_identity.rs::a_render_writes_a_real_file_with_the_frames_the_plan_promised` |
 | libass 丢掉字幕主色的 alpha 字节 | `caption_pixels.rs::an_outline_colours_alpha_is_drawn_and_a_transparent_one_is_not` |
 | 内存测试只断言「差值」，于是两端都漏掉了 52 倍的回归 | `memory.rs::peak_memory_does_not_grow_with_film_length`（同时断言斜率与绝对上限） |
+| 区间渲染被质量门按「文件起点」读，时间码整体平移且退出码 0 | `gate_window.rs::a_windowed_black_span_is_reported_at_the_timeline_frame_a_full_render_names` |
+| 变速镜的总长没有测试钉住，删掉缩放后其余 14 条仍全绿 | `ledger.rs::a_speeding_clip_declares_the_scaled_length_and_the_total_follows_it` |
+| 写边界不声明输出像素格式，删掉 `format=yuv420p` 后其余 13 条仍全绿 | `codec_args.rs::the_write_boundary_conforms_the_delivery_to_4_2_0` |
+| ASS 文档不声明画布尺寸，libass 退回 384×288，每条字幕都错位 | `captions.rs::the_document_declares_the_canvas_as_its_play_resolution` |
+| 带 UTF-8 BOM 的文档读不了——而 BOM 正是本机 PowerShell 写出来的 | `document_bom.rs::a_film_document_with_a_bom_loads` |
+| `look draft` 用散文教 agent 手工把原点加到每个 finding 上 | `gate_frame_origin.rs::the_draft_payload_names_the_flag_instead_of_asking_the_reader_to_add_it` |
+| 测试的临时目录「进入即销毁」，并行跑互相删除，结果取决于调度 | `support::scratch` 每次调用独占目录（无独立测试，改的是地雷本身） |
 
 ## 设计文档
 

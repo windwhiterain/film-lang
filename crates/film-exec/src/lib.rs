@@ -62,10 +62,22 @@
 //! | [`decode`] | ffmpeg as a codec: subprocess, bounded channel, chroma boundary |
 //! | [`encode`] | ffmpeg as a codec: subprocess, bitexact flags |
 //! | [`render`] | the pull loop |
+//! | [`audio`] | the whole sound path in the f64 sample domain, before encoding |
 //!
-//! Audio and captions are later phases. This phase renders clips with cuts,
-//! dissolves and fades, animated geometry and colour grading, and says loudly
-//! what it does not do rather than degrading it quietly — see
+//! # Audio happens before encoding (SPEC C16)
+//!
+//! Every audio decision the old renderer spelled as an ffmpeg filter — `atrim`,
+//! `atempo`, `adelay`, `amix`, `loudnorm`, `volume`, `afade` — is now made here,
+//! on samples, in `f64`, and ffmpeg is left with the codec. [`audio::mix`] sums;
+//! it never averages, because `amix normalize=1` divides by the number of
+//! *currently active* inputs and that produced a measured **+37.9 dB level ramp**
+//! across a 258 s film. [`audio::loudness`] measures EBU R128 on the same samples
+//! and agrees with ffmpeg's `ebur128` — which is the measurement the `loudness`
+//! quality gate runs — to **0.041 LU**.
+//!
+//! Captions are a later phase. This phase renders clips with cuts, dissolves and
+//! fades, animated geometry, colour grading and a complete audio mixdown, and
+//! says loudly what it does not do rather than degrading it quietly — see
 //! [`plan::Plan::notes`] and [`ExecError::Unimplemented`].
 //!
 //! # A transition costs time (SPEC C8)
@@ -106,6 +118,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ledger::MAX_CLIP_FRAMES;
 
+pub mod audio;
 pub mod blend;
 pub mod decode;
 pub mod encode;
@@ -117,6 +130,7 @@ pub mod property;
 pub mod render;
 pub mod schedule;
 
+pub use audio::{AudioFormat, Bed, GainCurve, Samples};
 pub use blend::{BlendMode, Join, JoinKind, Paint};
 pub use decode::{DecodeConfig, Decoder};
 pub use encode::{EncodeSpec, Encoder};
@@ -160,9 +174,7 @@ pub enum ExecError {
     )]
     TimelineOverflow { clip: String, at: i64, len: i64 },
 
-    #[error(
-        "exact time arithmetic overflowed while computing {what} at local frame {layer_local}"
-    )]
+    #[error("exact time arithmetic overflowed while computing {what} at local frame {layer_local}")]
     ArithmeticOverflow {
         what: &'static str,
         layer_local: i64,
@@ -260,6 +272,60 @@ pub enum ExecError {
 
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+
+    // ------------------------------------------------------------ audio (C16)
+    /// Two beds that cannot be summed because they are not the same shape.
+    ///
+    /// The mix has no resampler, so this is a refusal rather than a conversion.
+    /// The IR carries one `AudioTarget` and no per-clip sample rate or channel
+    /// count, so there is nothing to resample *from*: every bed is decoded at
+    /// the film's own [`crate::audio::AudioFormat`] before it reaches the mix,
+    /// and a bed that is not at that format means a caller skipped that step.
+    #[error(
+        "audio bed `{clip}` is {} but the mix is {}: beds are decoded at the film's format \
+         before mixing, and this mix does not resample",
+        .got, .want
+    )]
+    AudioFormatMismatch {
+        clip: String,
+        want: crate::audio::AudioFormat,
+        got: crate::audio::AudioFormat,
+    },
+
+    /// A bed reaches past the end of the programme.
+    ///
+    /// The ledger decides every clip's length, so this cannot happen for a plan
+    /// that came through [`plan::Plan::compile`]. It is its own variant anyway,
+    /// because the alternative — truncating the bed — produces a mix that is
+    /// correct, silent, and out of sync, which is the failure class SPEC §8 is
+    /// a list of.
+    #[error("audio bed `{clip}` runs to timeline frame {end} but the film is {timeline} frames")]
+    AudioBedPastEnd {
+        clip: String,
+        end: i64,
+        timeline: i64,
+    },
+
+    /// A gain curve produced a value that is not a number.
+    ///
+    /// Its own variant because the consequence is the specific failure the
+    /// project has already hit once: `0.0 * inf` is NaN, and an encoder handed
+    /// NaN refuses the stream with `Input contains (near) NaN`. Refusing here
+    /// names the clip and the frame instead of leaving it to a subprocess.
+    #[error("audio gain curve evaluated to {gain} at frame {at}, which is not a finite gain")]
+    NonFiniteAudioGain { at: Frame, gain: f64 },
+
+    #[error("a linear audio gain must be finite and non-negative, got {gain}")]
+    BadAudioGain { gain: f64 },
+
+    #[error("loudness target must be a finite number of LUFS, got {target_lufs}")]
+    BadLoudnessTarget { target_lufs: f64 },
+
+    #[error("audio source range {from_secs}..{to_secs:?} is not a forward span of time")]
+    BadAudioRange {
+        from_secs: f64,
+        to_secs: Option<f64>,
+    },
 }
 
 impl ExecError {
@@ -328,11 +394,7 @@ impl std::fmt::Display for Scale {
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
-    if b == 0 {
-        a
-    } else {
-        gcd(b, a % b)
-    }
+    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 /// What an output of this render looks like: a size and a working space.

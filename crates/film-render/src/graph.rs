@@ -394,7 +394,8 @@ fn motion_plan(
         .chain(clip.speed_curve.as_ref().map(|sc| &sc.curve))
         .collect();
 
-    let rate_is_identity = clip.speed_curve.is_none() && (clip.effective_speed() - 1.0).abs() < 1e-9;
+    let rate_is_identity =
+        clip.speed_curve.is_none() && (clip.effective_speed() - 1.0).abs() < 1e-9;
 
     // ---- the expression lowering: measured, and it does not work.
     //
@@ -431,14 +432,19 @@ fn motion_plan(
         && rate_is_identity
         && asset_fps == film_fps
         && motion.is_some_and(|m| !m.is_empty())
-        && curves
-            .iter()
-            .all(|c| crate::animate::expression(&crate::animate::localize(c, clip), "n", length).is_some());
+        && curves.iter().all(|c| {
+            crate::animate::expression(&crate::animate::localize(c, clip), "n", length).is_some()
+        });
 
     if expressible {
         let (spans, shapes) = motion_runs(clip, cw, ch, length);
         if !(fade_in && spans.len() > 1) {
-            return Some(MotionPlan { spans, length, lowering: Lowering::Expression, shapes });
+            return Some(MotionPlan {
+                spans,
+                length,
+                lowering: Lowering::Expression,
+                shapes,
+            });
         }
     }
 
@@ -449,7 +455,12 @@ fn motion_plan(
         per_property.push(crate::animate::lower_curve(&local, length).spans);
     }
     let spans = crate::animate::union_spans(&per_property, length);
-    Some(MotionPlan { spans, length, lowering: Lowering::Constant, shapes: Vec::new() })
+    Some(MotionPlan {
+        spans,
+        length,
+        lowering: Lowering::Constant,
+        shapes: Vec::new(),
+    })
 }
 
 /// A silent span still needs an audio stream of the right length.
@@ -509,7 +520,11 @@ fn motion_of(clip: &Clip) -> Option<&film_ir::Motion> {
 /// one the IR describes, and there is nothing in a frame count to notice it.
 fn shape_at(clip: &Clip, frame: Frame, w: u32, h: u32) -> ChainShape {
     let Some(motion) = motion_of(clip) else {
-        return ChainShape { finish: Finish::Fit, scale_on: false, rotate_on: false };
+        return ChainShape {
+            finish: Finish::Fit,
+            scale_on: false,
+            rotate_on: false,
+        };
     };
     let mut base = (w, h);
     if let Some(cc) = &motion.crop {
@@ -542,7 +557,11 @@ fn shape_at(clip: &Clip, frame: Frame, w: u32, h: u32) -> ChainShape {
     if rotate_on {
         finish = Finish::Fit;
     }
-    ChainShape { finish, scale_on, rotate_on }
+    ChainShape {
+        finish,
+        scale_on,
+        rotate_on,
+    }
 }
 
 /// Cut an animated clip where its *filter shape* changes, not where its value
@@ -553,7 +572,12 @@ fn shape_at(clip: &Clip, frame: Frame, w: u32, h: u32) -> ChainShape {
 /// one chain per *run* of frames that render through the same filters, and a
 /// monotone zoom is two runs whatever its length. Peak memory is then a function
 /// of the keyframe count, not of the frame count.
-fn motion_runs(clip: &Clip, w: u32, h: u32, length: Frame) -> (Vec<crate::animate::Span>, Vec<ChainShape>) {
+fn motion_runs(
+    clip: &Clip,
+    w: u32,
+    h: u32,
+    length: Frame,
+) -> (Vec<crate::animate::Span>, Vec<ChainShape>) {
     let mut spans = Vec::new();
     let mut shapes = Vec::new();
     let mut start = 0i64;
@@ -756,7 +780,11 @@ fn six_dp_expr(raw: &str) -> String {
 /// Returns the expression and whether it varies. The flag matters: a constant
 /// needs no `eval=frame`, and leaving it off keeps the emitted text identical to
 /// what the per-frame path produced for a clip whose curve never moves.
-fn run_expr(clip: &Clip, curve: &film_ir::Curve, span: &crate::animate::Span) -> Result<(String, bool), RenderError> {
+fn run_expr(
+    clip: &Clip,
+    curve: &film_ir::Curve,
+    span: &crate::animate::Span,
+) -> Result<(String, bool), RenderError> {
     let local = crate::animate::localize(curve, clip);
     let rebased = crate::animate::rebase(&local, span.start);
     match crate::animate::expression(&rebased, "n", Frame(span.len() as i64)) {
@@ -794,7 +822,9 @@ fn motion_chain_expr(
     out_w: u32,
     out_h: u32,
 ) -> Result<Option<String>, RenderError> {
-    let Some(motion) = motion_of(clip) else { return Ok(None) };
+    let Some(motion) = motion_of(clip) else {
+        return Ok(None);
+    };
     let (w, h) = canvas(out_w, out_h);
     let span = &plan.spans[si];
     let shape = plan.shapes[si];
@@ -821,7 +851,9 @@ fn motion_chain_expr(
     }
 
     if shape.scale_on {
-        let Some(sc) = &motion.scale else { return Ok(None) };
+        let Some(sc) = &motion.scale else {
+            return Ok(None);
+        };
         let (s, varies) = run_expr(clip, sc, span)?;
         let s = six_dp_expr(&s);
         // `eval=frame` is what turns `w` and `h` into per-frame quantities. Left
@@ -832,7 +864,9 @@ fn motion_chain_expr(
     }
 
     if shape.rotate_on {
-        let Some(rc) = &motion.rotate else { return Ok(None) };
+        let Some(rc) = &motion.rotate else {
+            return Ok(None);
+        };
         let (d, _) = run_expr(clip, rc, span)?;
         pieces.push(format!(
             "rotate='({})*PI/180':ow=rotw(iw):oh=roth(ih)",
@@ -1269,9 +1303,7 @@ fn build_pass(
                 // is the difference between one resample per frame and one per
                 // clip.
                 Lowering::Expression => plan.spans.len() > 1,
-                Lowering::Constant => {
-                    shares_one_normalisation(clips[i], plan, film_fps, asset_fps)
-                }
+                Lowering::Constant => shares_one_normalisation(clips[i], plan, film_fps, asset_fps),
             };
             let mut vlabels: Vec<String> = Vec::new();
             let mut alabels: Vec<String> = Vec::new();
@@ -1282,7 +1314,9 @@ fn build_pass(
                 // the whole clip instead of once per span.
                 let mut head = format!(
                     "[{k}:v]trim=start={:.6}:end={:.6},{}",
-                    seg.src_in, seg.src_out, picture_tail(seg.speed)
+                    seg.src_in,
+                    seg.src_out,
+                    picture_tail(seg.speed)
                 );
                 for c in &static_video {
                     head.push(',');
@@ -1294,10 +1328,7 @@ fn build_pass(
                 let fan: String = (0..plan.spans.len())
                     .map(|si| format!("[mvp{i}_{si}]"))
                     .collect();
-                parts.push(format!(
-                    "[{hub}]split=outputs={}{fan}",
-                    plan.spans.len()
-                ));
+                parts.push(format!("[{hub}]split=outputs={}{fan}", plan.spans.len()));
             }
             for (si, span) in plan.spans.iter().enumerate() {
                 // Span bounds are clip-local source frames; the absolute source
@@ -1581,9 +1612,7 @@ fn build_pass(
             // heard in the previous pass is played a second time — audible as a
             // doubled narration line, and a gate cannot see it.
             let elapsed = pass_start.0 - at.0;
-            src_in_frame = Frame(
-                src_in_frame.0 + (elapsed as f64 * speed).round() as i64,
-            );
+            src_in_frame = Frame(src_in_frame.0 + (elapsed as f64 * speed).round() as i64);
             at = pass_start;
         }
         let src_in = asset.media.fps.frames_to_seconds(src_in_frame.0);
@@ -2160,7 +2189,11 @@ fn build_passes<'a>(
         }
         let dest = workdir.join(format!("pass{tag}.mp4"));
         let plan = assemble(film, &dest, built);
-        done.push(Pass { clips: group, plan, chains });
+        done.push(Pass {
+            clips: group,
+            plan,
+            chains,
+        });
     }
     // The worklist is a stack, so the halves come out in whatever order they were
     // pushed. Programme order is not optional: the passes are joined in this
@@ -2229,7 +2262,10 @@ fn join_passes(parts: &[PathBuf], out: &Path, workdir: &Path) -> Result<(), Rend
         // Windows path reaches the demuxer with its separators flipped, since
         // backslashes would be read as escapes.
         let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        list.push_str(&format!("file '{}'\n", abs.display().to_string().replace('\\', "/")));
+        list.push_str(&format!(
+            "file '{}'\n",
+            abs.display().to_string().replace('\\', "/")
+        ));
     }
     let list_path = workdir.join("passes.txt");
     std::fs::write(&list_path, list)?;
@@ -2370,7 +2406,9 @@ pub fn render(
         }
     }
 
-    let total_frames = passes.iter().fold(Frame(0), |a, p| Frame(a.0 + p.plan.total_frames.0));
+    let total_frames = passes
+        .iter()
+        .fold(Frame(0), |a, p| Frame(a.0 + p.plan.total_frames.0));
     let duration_secs: f64 = passes.iter().map(|p| p.plan.duration_secs).sum();
     let segments: Vec<Segment> = passes
         .iter()
@@ -2897,7 +2935,11 @@ mod tests {
             "101 rounds to 101 and then drops to the even number below it"
         );
         assert_eq!(even_pixel(100.0), 100, "already even");
-        assert_eq!(even_pixel(0.0), 2, "never below 2: yuv420p needs a real picture");
+        assert_eq!(
+            even_pixel(0.0),
+            2,
+            "never below 2: yuv420p needs a real picture"
+        );
         let chain = &span_chains(&p.filter_complex)[0];
         assert!(
             chain.contains("w=100:h=100"),
@@ -3061,7 +3103,8 @@ mod tests {
             geometry,
             vec!["pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p"],
             "a pull-back pads onto the canvas, got {geometry:?}"
-        );    }
+        );
+    }
 
     #[test]
     fn an_animated_crop_is_refitted_onto_the_output_canvas() {
@@ -3227,7 +3270,12 @@ mod tests {
         }
         let f = film_with(clips, vec![asset("a", 60.0, true)]);
         let (passes, _) = build_passes(&f, &tmp(), &tmp()).unwrap();
-        assert!(passes.len() > 1, "20 x 40 frames must not fit one graph: {} passes, chains {:?}", passes.len(), passes.iter().map(|p| p.chains).collect::<Vec<_>>());
+        assert!(
+            passes.len() > 1,
+            "20 x 40 frames must not fit one graph: {} passes, chains {:?}",
+            passes.len(),
+            passes.iter().map(|p| p.chains).collect::<Vec<_>>()
+        );
         for p in &passes {
             assert!(
                 p.chains <= budget,
@@ -3247,7 +3295,11 @@ mod tests {
         let long = vec![ramped("c1", "a", 0, budget as i64 * 2)];
         let f = film_with(long, vec![asset("a", 60.0, true)]);
         let (passes, warnings) = build_passes(&f, &tmp(), &tmp()).unwrap();
-        assert_eq!(passes.len(), 1, "one clip cannot be split without cutting the shot");
+        assert_eq!(
+            passes.len(),
+            1,
+            "one clip cannot be split without cutting the shot"
+        );
         assert!(
             warnings.iter().any(|w| w.contains("over the budget")),
             "a clip that cannot be bounded must say so: {warnings:?}"
@@ -3308,7 +3360,10 @@ mod tests {
             .filter(|p| p.clips[0].at.0 > 0)
             .filter(|p| p.clips[0].transition_in.is_some())
             .count();
-        assert!(named > 0, "the film must actually open passes on a transition");
+        assert!(
+            named > 0,
+            "the film must actually open passes on a transition"
+        );
         for p in passes.iter().filter(|p| p.clips[0].at.0 > 0) {
             assert!(
                 w.contains(&format!("`{}`", p.clips[0].id)),
@@ -3387,7 +3442,10 @@ mod tests {
             split_frames,
             whole.total_frames.0,
             passes.len(),
-            passes.iter().map(|p| p.plan.total_frames.0).collect::<Vec<_>>()
+            passes
+                .iter()
+                .map(|p| p.plan.total_frames.0)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -3410,8 +3468,7 @@ mod tests {
 
         // 100 + 100 - 6 + 100 - 6
         assert_eq!(
-            built.total_frames.0,
-            288,
+            built.total_frames.0, 288,
             "three clips and two 6-frame dissolves play 288 frames, not 300"
         );
 
@@ -3439,8 +3496,14 @@ mod tests {
             film_ir::Timebase::SourceFrame,
             film_ir::Interp::Linear,
             vec![
-                film_ir::KeyValue { at: Frame(0), value: 1.0 },
-                film_ir::KeyValue { at: Frame(len), value: 1.5 },
+                film_ir::KeyValue {
+                    at: Frame(0),
+                    value: 1.0,
+                },
+                film_ir::KeyValue {
+                    at: Frame(len),
+                    value: 1.5,
+                },
             ],
         );
         let mut c = clip_with_motion(
@@ -3448,7 +3511,10 @@ mod tests {
             asset,
             at,
             len,
-            film_ir::Motion { scale: Some(scale), ..film_ir::Motion::default() },
+            film_ir::Motion {
+                scale: Some(scale),
+                ..film_ir::Motion::default()
+            },
         );
         c.intent = Some("t".into());
         c
@@ -3470,13 +3536,7 @@ mod tests {
         // to make this number smaller and cannot say why the memory is still
         // bounded.
         for len in [4i64, 24, 240] {
-            let mut c = clip_with_motion(
-                "c1",
-                "a",
-                0,
-                len,
-                scale_motion(&[(0, 1.2), (len, 1.5)]),
-            );
+            let mut c = clip_with_motion("c1", "a", 0, len, scale_motion(&[(0, 1.2), (len, 1.5)]));
             c.intent = Some("t".into());
             let f = film_with(vec![c], vec![asset("a", 120.0, true)]);
             let p = plan(&f, Path::new("."), Path::new("out.mp4"), &tmp()).unwrap();
@@ -3778,11 +3838,7 @@ mod tests {
             0,
             240,
             crop_motion(
-                &[
-                    (0, 0.0),
-                    (10, 40.0),
-                    (100, 120.0),
-                ],
+                &[(0, 0.0), (10, 40.0), (100, 120.0)],
                 film_ir::Interp::Discrete,
             ),
         );

@@ -34,7 +34,7 @@ use film_ir::Fps;
 use film_render::colour::{Range as CodeRange, Rgb, YuvMatrix};
 
 use crate::plan::{ColourMatrix, ColourRange};
-use crate::{tool_path, Canvas, ExecError};
+use crate::{Canvas, ExecError, tool_path};
 
 /// The pixel format frames are handed to the encoder in. Full chroma, 16-bit.
 pub const PIX_FMT: &str = "yuv444p16le";

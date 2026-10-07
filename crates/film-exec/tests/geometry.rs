@@ -12,10 +12,10 @@
 //! a fixture that decodes a video would add a subprocess and a codec to a test
 //! whose subject is arithmetic.
 
-use film_exec::geom::{
-    canvas_rect, centred_offset, intersect, Pivot, Placed, Point, ScaleFactor, Transform,
-};
 use film_exec::Scale;
+use film_exec::geom::{
+    Pivot, Placed, Point, ScaleFactor, Transform, canvas_rect, centred_offset, intersect,
+};
 use film_render::numeric::Finish;
 
 // ===========================================================================

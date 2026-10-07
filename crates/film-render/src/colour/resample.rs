@@ -81,6 +81,15 @@ pub fn source_coordinate(dst_index: u32, src_len: u32, dst_len: u32) -> f32 {
 /// The lerp is written as `low + fraction * (high - low)` rather than as a
 /// weighted sum so that a zero fraction returns `low` bit for bit, which is what
 /// makes a unit scale exactly the identity rather than exactly-nearly it.
+///
+/// The upper bound of the coordinate clamp is **not** independently observable,
+/// which is worth knowing before anyone edits it: the [`min`] on the upper index
+/// already pins that index to `last`, so a coordinate above `last` yields
+/// `lower == upper == last` and the difference term vanishes. Mutation testing
+/// confirmed it — widening this clamp to `src.len()` turns nothing red. The
+/// clamp stays because it is where a reader looks for the edge policy, and
+/// because the *lower* bound genuinely is load-bearing; the invariant that a
+/// coordinate may not exceed `last` is enforced by the index, not by the clamp.
 pub fn bilinear_sample(src: &[f32], coordinate: f32) -> f32 {
     if src.is_empty() {
         return 0.0;
@@ -102,6 +111,12 @@ pub fn bilinear_sample(src: &[f32], coordinate: f32) -> f32 {
 /// that reaches past the last sample averages what exists rather than reading out
 /// of bounds or folding in a phantom zero — the same border argument as
 /// [`bilinear_sample`].
+///
+/// `overlap.max(0.0)` is likewise not load-bearing: the loop bounds guarantee
+/// `index < high` and `low <= index + 1`, so the overlap is never negative. It
+/// is kept because an unguarded subtraction of two derived bounds is the sort of
+/// thing a later edit to those bounds turns into a silent negative weight, and
+/// mutation testing cannot help there — there is no input that distinguishes it.
 ///
 /// The weighted sum starts from `+0.0`, so a result that is exactly zero comes
 /// back positive whatever the sign of the sample that produced it. Signed zero is

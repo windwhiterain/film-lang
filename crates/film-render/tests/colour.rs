@@ -661,6 +661,38 @@ fn the_working_space_changes_the_midpoint_of_a_dissolve() {
     assert_eq!(gamma, 0.5, "gamma-space midpoint is the stored midpoint");
     assert_eq!(quantize_code(gamma * 255.0), 128, "gamma midpoint in codes");
 
+    // The tie rule, pinned at ties the two plausible rules *disagree* on.
+    // Mutation testing found this gap: `127.5` above is a tie, but it is a tie
+    // that both round-half-away-from-zero and round-half-to-even resolve to
+    // `128`, because 128 is even. Asserting only that one tie left the whole
+    // rounding mode unpinned. `126.5` and `128.5` are the discriminating cases —
+    // half to even sends them to `126` and `128`.
+    assert_eq!(
+        quantize_code(127.5),
+        128,
+        "127.5 rounds up, to the even too"
+    );
+    assert_eq!(
+        quantize_code(126.5),
+        127,
+        "126.5 rounds up, against the even"
+    );
+    assert_eq!(
+        quantize_code(128.5),
+        129,
+        "128.5 rounds up, against the even"
+    );
+    assert_eq!(
+        quantize_code(255.5),
+        255,
+        "255.5 saturates rather than wrapping"
+    );
+    assert_eq!(
+        quantize_code(-0.5),
+        0,
+        "-0.5 saturates rather than wrapping"
+    );
+
     // The two are not accidentally the same. A guard rather than a proof: the
     // numbers above are the proof, this fails first if they converge.
     assert!(

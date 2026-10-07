@@ -184,9 +184,11 @@ impl Encoder {
 
     /// Append one composited frame.
     pub fn write(&mut self, canvas: &Canvas) -> Result<(), ExecError> {
+        // Straight into `scratch`, which is already sized for one frame. A
+        // conversion that handed back its own buffer would allocate six bytes a
+        // pixel per frame and then copy all of them once more to get here.
         self.scratch.clear();
-        self.scratch
-            .extend_from_slice(&to_yuv444p16(canvas, &self.spec));
+        append_yuv444p16(canvas, &self.spec, &mut self.scratch);
         let stdin = self
             .stdin
             .as_mut()
@@ -218,26 +220,52 @@ impl Encoder {
 /// gamma-encoded R'G'B', not on linear light), then the matrix, then the range.
 /// All three come from the functions `crate::colour` already pins.
 pub fn to_yuv444p16(canvas: &Canvas, spec: &EncodeSpec) -> Vec<u8> {
+    let mut out = Vec::with_capacity(canvas.pixels() * 6);
+    append_yuv444p16(canvas, spec, &mut out);
+    out
+}
+
+/// Append one composited frame to `out`, in [`to_yuv444p16`]'s format.
+///
+/// The buffer belongs to the caller so that converting a frame does not
+/// allocate: one frame is six bytes a pixel, so a conversion that returned a
+/// fresh buffer costs an allocation **and** a full copy into the caller's on
+/// every frame of the film. The arithmetic per pixel is the same three steps in
+/// the same order as the function above, and writes the same bytes; only the
+/// destination and the way the index is reached differ.
+///
+/// Nothing here reads `out`'s existing length except to append after it, so a
+/// caller may reuse one buffer for a whole film.
+fn append_yuv444p16(canvas: &Canvas, spec: &EncodeSpec, out: &mut Vec<u8>) {
     let matrix = spec.output_matrix();
     let range = spec.output_range();
     let working = canvas.working.as_colour();
     let count = canvas.pixels();
-    let mut luma = Vec::with_capacity(count * 2);
-    let mut cb_plane = Vec::with_capacity(count * 2);
-    let mut cr_plane = Vec::with_capacity(count * 2);
-    for i in 0..count {
+    let start = out.len();
+    out.resize(start + count * 6, 0);
+    let (luma, chroma) = out[start..].split_at_mut(count * 2);
+    let (cb_plane, cr_plane) = chroma.split_at_mut(count * 2);
+    // Indexed as `[u8; 2]` rather than as a `&mut [u8]` of length two, so each
+    // plane sample is one store of a whole sample instead of a `copy_from_slice`
+    // whose length the optimiser cannot see without checking it.
+    let (luma, _) = luma.as_chunks_mut::<2>();
+    let (cb_plane, _) = cb_plane.as_chunks_mut::<2>();
+    let (cr_plane, _) = cr_plane.as_chunks_mut::<2>();
+    for (((luma_pair, cb_pair), cr_pair), rgb) in luma
+        .iter_mut()
+        .zip(cb_plane.iter_mut())
+        .zip(cr_plane.iter_mut())
+        .zip(canvas.rgb.chunks_exact(3))
+    {
         let yuv = matrix.rgb_to_yuv(Rgb {
-            r: working.encode(canvas.rgb[i * 3]),
-            g: working.encode(canvas.rgb[i * 3 + 1]),
-            b: working.encode(canvas.rgb[i * 3 + 2]),
+            r: working.encode(rgb[0]),
+            g: working.encode(rgb[1]),
+            b: working.encode(rgb[2]),
         });
-        luma.extend_from_slice(&code16(range.encode_luma(yuv.y)));
-        cb_plane.extend_from_slice(&code16(range.encode_chroma(yuv.cb)));
-        cr_plane.extend_from_slice(&code16(range.encode_chroma(yuv.cr)));
+        *luma_pair = code16(range.encode_luma(yuv.y));
+        *cb_pair = code16(range.encode_chroma(yuv.cb));
+        *cr_pair = code16(range.encode_chroma(yuv.cr));
     }
-    luma.extend_from_slice(&cb_plane);
-    luma.extend_from_slice(&cr_plane);
-    luma
 }
 
 /// An 8-bit code widened to a 16-bit plane sample.

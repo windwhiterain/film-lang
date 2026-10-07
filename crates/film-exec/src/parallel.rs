@@ -1,4 +1,4 @@
-//! One frame's compositing, split across cores by row band.
+//! One frame, split across cores by row band.
 //!
 //! # The whole argument
 //!
@@ -8,6 +8,12 @@
 //! what the sequential loop computes for those rows — the same arithmetic on the
 //! same inputs, in the same order — and a parallel frame is a set of disjoint
 //! sequential frames, not a decomposition of one.
+//!
+//! The write boundary is the same argument for the same reason: encoding one row
+//! reads that row's three working samples and writes that row's three plane
+//! samples. So there is one [`Threads`], one [`map_bands`], one split, and one
+//! [`MIN_ROWS_PER_BAND`] across the whole of a frame — never a second
+//! implementation that could drift from the first.
 //!
 //! This is why there is no tolerance anywhere in this module and no comparison
 //! test anywhere in this crate that uses one. There is nothing to be close to.

@@ -1,4 +1,5 @@
-//! One frame's compositing, split across cores by row band.
+//! One frame's compositing and its write boundary, split across cores by row
+//! band.
 //!
 //! **The claim.** A frame is split by row band, a row is computed from that row
 //! alone, so a frame drawn on twenty workers and a frame drawn on one are the
@@ -16,11 +17,14 @@
 //! that a frame has two live layers at once and a blend weight that is a division
 //! rather than a constant. A second clip adds a static 45-degree rotation.
 //!
-//! **Where the bytes are compared.** Over the raw composited `f32` bits, before
-//! the 8-bit write boundary. A re-decoded file would fold the encoder in and let
-//! a small arithmetic difference round away; the raw bits cannot. The comparison
-//! is element-by-element rather than over a hash, so a failure names the frame and
-//! the pixel.
+//! **Where the bytes are compared.** Twice, and both matter. Over the raw
+//! composited `f32` bits, before the 8-bit write boundary — a re-decoded file
+//! would fold the encoder in and let a small arithmetic difference round away,
+//! and the raw bits cannot. And over the bytes the encoder is actually given, and
+//! over the encoded file itself, because the write boundary is split by row too
+//! and a band that computed the wrong plane would not show up above it. Every
+//! comparison is element-by-element rather than over a hash, so a failure names
+//! the frame and the pixel.
 //!
 //! Also here, because they are the three ways this could be wrong rather than
 //! slow: the worker count is the count it says it is, the working set does not
@@ -32,6 +36,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex, MutexGuard};
 
+use film_exec::encode::{EncodeSpec, Encoder, to_yuv444p16};
 use film_exec::parallel::{self, MIN_ROWS_PER_BAND};
 use film_exec::{DecodeConfig, Plan, Renderer, Scale, Threads, View, Working};
 use film_ir::{
@@ -243,6 +248,200 @@ fn a_short_canvas_composites_identically_at_every_worker_count() {
             );
         }
     }
+}
+
+// ===========================================================================
+// The write boundary
+// ===========================================================================
+
+/// **The deliverable, on the bytes the encoder is actually handed.**
+///
+/// Same film as the compositing equality above — animated pan, zoom and a
+/// 23.5-degree rotation, a grade, a twelve-frame dissolve, a static 45-degree
+/// rotation on the second clip — because a band of the write boundary that
+/// computed a row's luma from a neighbouring row would have to be caught by
+/// something, and an axis-aligned grid would not catch it.
+///
+/// Element by element over the `yuv444p16` bytes, not over a hash and not with
+/// a tolerance: the three `powf` calls a pixel are exact IEEE arithmetic on the
+/// same inputs, so the answers are equal or they are different, and there is no
+/// third possibility to be close to.
+#[test]
+fn a_frame_encodes_to_the_same_bytes_at_one_worker_and_at_twelve() {
+    let _turn = turn();
+    let Some(_) = require_ffmpeg() else {
+        return;
+    };
+    let root = scratch("threads-encode-equality");
+    make_source(&root, "src.mkv", FRAMES as u32, RATE, CANVAS.0, CANVAS.1);
+    let film = awkward_film("threads-encode", CANVAS, FRAMES);
+    let plan = Plan::compile(&film).expect("a valid plan");
+    let view = View::scaled(CANVAS, Scale::FULL, plan.working);
+    let spec = EncodeSpec::new(CANVAS.0, CANVAS.1, fps(RATE));
+    let many = Threads::new(MANY).expect("a worker count");
+    let mut renderer = Renderer::new(plan, &root, view, DecodeConfig::default());
+
+    let mut compared = 0u64;
+    for frame in renderer.frames(Frame(0)..Frame(FRAMES)).expect("a window") {
+        let canvas = frame.expect("a frame");
+        let one = to_yuv444p16(&canvas, &spec, Threads::one());
+        let wide = to_yuv444p16(&canvas, &spec, many);
+        assert_eq!(
+            one.len(),
+            wide.len(),
+            "frame {:?}: different byte counts",
+            canvas.timeline
+        );
+        assert_eq!(
+            one.len(),
+            canvas.pixels() * 6,
+            "frame {:?}: not six bytes a pixel",
+            canvas.timeline
+        );
+        for (at, (x, y)) in one.iter().zip(wide.iter()).enumerate() {
+            assert_eq!(
+                x, y,
+                "frame {:?}: yuv444p16 byte {at} is {x:#04x} at one worker and {y:#04x} at {MANY}",
+                canvas.timeline
+            );
+        }
+        compared += 1;
+    }
+    assert_eq!(compared, FRAMES as u64, "every frame was encoded twice");
+    println!(
+        "{compared} frames of {}x{}, byte-identical at one worker and at {MANY}",
+        CANVAS.0, CANVAS.1
+    );
+}
+
+/// And the same claim all the way into the file, composite and write boundary
+/// both configured at each count — because a difference that survives the pipe
+/// and the codec is a difference a gate would report as a picture problem.
+///
+/// The two arms are encoded one after another rather than at once, so the
+/// comparison is not a measurement of what this machine does when two libx264
+/// subprocesses share it.
+#[test]
+fn a_delivery_is_the_same_file_at_one_worker_and_at_twelve() {
+    let _turn = turn();
+    let Some(_) = require_ffmpeg() else {
+        return;
+    };
+    let root = scratch("threads-encode-file");
+    make_source(&root, "src.mkv", FRAMES as u32, RATE, CANVAS.0, CANVAS.1);
+    let film = awkward_film("threads-file", CANVAS, FRAMES);
+    let plan = Plan::compile(&film).expect("a valid plan");
+    let view = View::scaled(CANVAS, Scale::FULL, plan.working);
+    let spec = EncodeSpec::new(CANVAS.0, CANVAS.1, fps(RATE));
+    let many = Threads::new(MANY).expect("a worker count");
+
+    let one = deliver(
+        &root,
+        &plan,
+        &view,
+        &spec,
+        FRAMES,
+        Threads::one(),
+        "one.mp4",
+    );
+    let wide = deliver(&root, &plan, &view, &spec, FRAMES, many, "many.mp4");
+    assert_eq!(
+        one.len(),
+        wide.len(),
+        "the two deliveries are different lengths: {} and {} bytes",
+        one.len(),
+        wide.len()
+    );
+    assert!(!one.is_empty(), "the delivery produced an empty file");
+    for (at, (x, y)) in one.iter().zip(wide.iter()).enumerate() {
+        assert_eq!(
+            x, y,
+            "encoded file byte {at} is {x:#04x} at one worker and {y:#04x} at {MANY}"
+        );
+    }
+    println!(
+        "{} bytes, byte-identical at one worker and at {MANY}",
+        one.len()
+    );
+}
+
+/// One worker count for the whole frame, as `render_to_file` does it.
+fn deliver(
+    root: &Path,
+    plan: &Plan,
+    view: &View,
+    spec: &EncodeSpec,
+    frames: i64,
+    threads: Threads,
+    name: &str,
+) -> Vec<u8> {
+    let mut renderer = Renderer::new(plan.clone(), root, view.clone(), DecodeConfig::default())
+        .with_threads(threads);
+    let out = root.join(name);
+    let mut encoder = Encoder::open(&out, spec)
+        .expect("an encoder")
+        .with_threads(threads);
+    for frame in renderer.frames(Frame(0)..Frame(frames)).expect("a window") {
+        encoder
+            .write(&frame.expect("a frame"))
+            .expect("a written frame");
+    }
+    encoder.finish().expect("a finished encode");
+    std::fs::read(&out).expect("the encoded file")
+}
+
+/// A frame too short to be worth a thread is encoded on one thread, and the same
+/// frame at either count is the same bytes.
+///
+/// The band count is the assertion that it stayed sequential — the encoder splits
+/// on `threads.rows(canvas.height)` and `rows` is one range at this height, which
+/// means `map_bands` runs its single item on the calling thread and spawns
+/// nothing. That is the same shape of claim as the short-canvas compositing test
+/// above, and for the same reason: there is no per-call thread count to read, so
+/// the split itself is what has to be pinned.
+#[test]
+fn a_frame_too_short_to_band_stays_sequential_and_encodes_the_same() {
+    let _turn = turn();
+    let Some(_) = require_ffmpeg() else {
+        return;
+    };
+    let canvas = (32, 8);
+    let asked = 16usize;
+    let many = Threads::new(asked).expect("a worker count");
+    assert_eq!(
+        many.bands(canvas.1),
+        1,
+        "{asked} workers on {canvas:?} is not one band, so the sequential line moved"
+    );
+    assert_eq!(
+        many.bands(MIN_ROWS_PER_BAND - 1),
+        1,
+        "one row short of a band is not split"
+    );
+
+    let root = scratch("threads-encode-short");
+    make_source(&root, "src.mkv", 12, RATE, canvas.0, canvas.1);
+    let film = awkward_film("short-encode", canvas, 12);
+    let plan = Plan::compile(&film).expect("a valid plan");
+    let view = View::scaled(canvas, Scale::FULL, plan.working);
+    let spec = EncodeSpec::new(canvas.0, canvas.1, fps(RATE));
+    let mut renderer = Renderer::new(plan, &root, view, DecodeConfig::default());
+
+    let mut compared = 0u64;
+    for frame in renderer.frames(Frame(0)..Frame(12)).expect("a window") {
+        let canvas = frame.expect("a frame");
+        let one = to_yuv444p16(&canvas, &spec, Threads::one());
+        let wide = to_yuv444p16(&canvas, &spec, many);
+        for (at, (x, y)) in one.iter().zip(wide.iter()).enumerate() {
+            assert_eq!(
+                x, y,
+                "frame {:?}: byte {at} is {x:#04x} at one worker and {y:#04x} at {asked}",
+                canvas.timeline
+            );
+        }
+        compared += 1;
+    }
+    assert_eq!(compared, 12, "every frame was encoded twice");
 }
 
 // ===========================================================================
@@ -570,6 +769,11 @@ fn a_render_that_fails_midway_leaves_no_worker_writing_afterwards() {
 
 /// Set on the child process to say "you are the measurement, not the test".
 const CHILD: &str = "FILM_EXEC_THREADS_CHILD";
+/// The child that renders and does not encode.
+const CHILD_COMPOSITE: &str = "memory_child_renders_one_film";
+/// The child that renders **and** encodes, so the write boundary is inside the
+/// measurement.
+const CHILD_DELIVERY: &str = "memory_child_delivers_one_film";
 
 const SMALL: (u32, u32) = (160, 90);
 const CHILD_FRAMES: u32 = 1200;
@@ -600,8 +804,8 @@ fn peak_working_set_does_not_grow_with_the_worker_count() {
     let root = scratch("threads-memory");
     make_source(&root, "src.mkv", CHILD_FRAMES, RATE, SMALL.0, SMALL.1);
 
-    let one = measure(&root, 1);
-    let many = measure(&root, 20);
+    let one = measure(CHILD_COMPOSITE, &root, 1);
+    let many = measure(CHILD_COMPOSITE, &root, 20);
     println!("peak working set at 1 worker:  {:.2} MB", mib(one));
     println!("peak working set at 20 workers: {:.2} MB", mib(many));
     println!("difference: {:.2} MB", mib(many.abs_diff(one)));
@@ -625,23 +829,62 @@ fn peak_working_set_does_not_grow_with_the_worker_count() {
     assert!(many > 0, "the measurement returned nothing");
 }
 
-/// The smallest of [`TRIALS`] child runs at `threads`.
-fn measure(root: &std::path::Path, threads: usize) -> u64 {
+/// The same claim for the **write boundary**, which is now split by row too.
+///
+/// Delivery is where a second parallelisation would cost the most and where it
+/// would be hardest to notice: the band writes into the caller's own frame
+/// buffer, so a worker that copied the frame would double a frame's memory for
+/// every worker and nobody would see it in the picture. So the child here runs
+/// the whole delivery — decode, composite, banded write, pipe — and the number to
+/// watch is still the difference between one worker and twenty.
+#[test]
+fn the_write_boundary_costs_stacks_and_not_frames() {
+    let _turn = turn();
+    let Some(_) = require_ffmpeg() else {
+        return;
+    };
+    let root = scratch("threads-encode-memory");
+    make_source(&root, "src.mkv", CHILD_FRAMES, RATE, SMALL.0, SMALL.1);
+
+    let one = measure(CHILD_DELIVERY, &root, 1);
+    let many = measure(CHILD_DELIVERY, &root, 20);
+    println!(
+        "peak working set, delivery at 1 worker:  {:.2} MB",
+        mib(one)
+    );
+    println!(
+        "peak working set, delivery at 20 workers: {:.2} MB",
+        mib(many)
+    );
+    println!("difference: {:.2} MB", mib(many.abs_diff(one)));
+    println!(
+        "one frame of yuv444p16 is {:.2} MB, so twenty private frames would have cost {:.1} MB more",
+        mib((SMALL.0 * SMALL.1 * 6) as u64),
+        mib((SMALL.0 * SMALL.1 * 6) as u64) * 19.0
+    );
+
+    let slack: u64 = 8 * 1024 * 1024;
+    assert!(
+        many.abs_diff(one) <= slack,
+        "twenty workers moved the peak working set of a delivery by {:.2} MB against one; a \
+         band is a slice of the caller's frame and not a frame of its own",
+        mib(many.abs_diff(one))
+    );
+    assert!(many > 0, "the measurement returned nothing");
+}
+
+/// The smallest of [`TRIALS`] child runs of `child` at `threads`.
+fn measure(child: &str, root: &std::path::Path, threads: usize) -> u64 {
     (0..TRIALS)
-        .map(|_| measure_once(root, threads))
+        .map(|_| measure_once(child, root, threads))
         .min()
         .expect("at least one trial")
 }
 
-fn measure_once(root: &std::path::Path, threads: usize) -> u64 {
+fn measure_once(child: &str, root: &std::path::Path, threads: usize) -> u64 {
     let exe = std::env::current_exe().expect("this test binary");
     let output = std::process::Command::new(exe)
-        .args([
-            "--exact",
-            "memory_child_renders_one_film",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+        .args(["--exact", child, "--nocapture", "--test-threads=1"])
         .env(CHILD, format!("{}|{}", root.display(), threads))
         .output()
         .expect("the test binary can re-run itself");
@@ -673,17 +916,63 @@ fn mib(bytes: u64) -> f64 {
 /// The child half: one render at one worker count, then its own high-water mark.
 #[test]
 fn memory_child_renders_one_film() {
-    let Ok(spec) = std::env::var(CHILD) else {
+    let Some((root, threads)) = child_request() else {
         return;
     };
-    let mut parts = spec.split('|');
-    let root = std::path::PathBuf::from(parts.next().expect("a root"));
-    let threads: usize = parts
-        .next()
-        .expect("a worker count")
-        .parse()
-        .expect("a number");
+    let threads = Threads::new(threads).expect("a worker count");
+    let mut rendered = 0u64;
+    for frame in child_renderer(&root, threads)
+        .frames(Frame(0)..Frame(CHILD_FRAMES as i64))
+        .expect("a window")
+    {
+        assert_eq!(frame.expect("a frame").timeline, Frame(rendered as i64));
+        rendered += 1;
+    }
+    assert_eq!(rendered, CHILD_FRAMES as u64, "every frame was composited");
+    println!("PEAK_BYTES={}", peak_working_set_bytes());
+}
 
+/// The same child, plus the encoder: one worker count for the whole frame, which
+/// is what a delivery does and what the memory claim has to cover.
+#[test]
+fn memory_child_delivers_one_film() {
+    let Some((root, threads)) = child_request() else {
+        return;
+    };
+    let threads = Threads::new(threads).expect("a worker count");
+    let mut renderer = child_renderer(&root, threads);
+    let spec = EncodeSpec::new(SMALL.0, SMALL.1, fps(RATE));
+    let out = root.join("delivery.mp4");
+    let mut encoder = Encoder::open(&out, &spec)
+        .expect("an encoder")
+        .with_threads(threads);
+    let mut delivered = 0u64;
+    for frame in renderer
+        .frames(Frame(0)..Frame(CHILD_FRAMES as i64))
+        .expect("a window")
+    {
+        encoder
+            .write(&frame.expect("a frame"))
+            .expect("a written frame");
+        delivered += 1;
+    }
+    encoder.finish().expect("a finished encode");
+    assert_eq!(delivered, CHILD_FRAMES as u64, "every frame was encoded");
+    println!("PEAK_BYTES={}", peak_working_set_bytes());
+}
+
+/// Where this file's child measurements come from, or `None` in a parent.
+fn child_request() -> Option<(std::path::PathBuf, usize)> {
+    let request = std::env::var(CHILD).ok()?;
+    let mut parts = request.split('|');
+    let root = std::path::PathBuf::from(parts.next()?);
+    let threads = parts.next()?.parse().ok()?;
+    Some((root, threads))
+}
+
+/// The film both children render: one asset, one layer, no motion, at
+/// [`SMALL`].
+fn child_renderer(root: &std::path::Path, threads: Threads) -> Renderer {
     let film = film_one_asset(
         "memory",
         fps(RATE),
@@ -699,18 +988,7 @@ fn memory_child_renders_one_film() {
     );
     let plan = Plan::compile(&film).expect("a valid plan");
     let view = View::scaled(SMALL, Scale::FULL, Working::Linear);
-    let mut renderer = Renderer::new(plan, &root, view, DecodeConfig::default())
-        .with_threads(Threads::new(threads).expect("a worker count"));
-    let mut rendered = 0u64;
-    for frame in renderer
-        .frames(Frame(0)..Frame(CHILD_FRAMES as i64))
-        .expect("a window")
-    {
-        assert_eq!(frame.expect("a frame").timeline, Frame(rendered as i64));
-        rendered += 1;
-    }
-    assert_eq!(rendered, CHILD_FRAMES as u64, "every frame was composited");
-    println!("PEAK_BYTES={}", peak_working_set_bytes());
+    Renderer::new(plan, root, view, DecodeConfig::default()).with_threads(threads)
 }
 
 #[cfg(windows)]

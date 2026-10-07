@@ -657,7 +657,10 @@ pub fn render_to_file(
         )
     });
 
-    let mut encoder = Encoder::open(out, &spec)?;
+    // One worker count for the whole frame, composite and write boundary alike:
+    // both are split by row band on the same `Threads`, so a delivery that asked
+    // for one worker count asked for it of both halves.
+    let mut encoder = Encoder::open(out, &spec)?.with_threads(renderer.threads());
     let mut frames = 0u64;
     {
         let iterator = renderer.frames(range)?;

@@ -8,6 +8,7 @@
 pub mod animate;
 pub mod captions;
 pub mod graph;
+pub mod numeric;
 pub mod sequence_input;
 
 use film_ir::validate::Report;

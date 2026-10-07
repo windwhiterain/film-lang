@@ -895,3 +895,121 @@ fn a_resolved_transform_reads_the_way_the_ir_wrote_it() {
     assert!(!transform.is_identity((200, 100)));
     assert!(track.rewinds() == 0, "a forward sweep");
 }
+
+// ===========================================================================
+// End to end, through ffmpeg
+// ===========================================================================
+
+/// **A pan moves the picture in an actual render.** The live defect, end to end.
+///
+/// Everything above proves the transform. This proves the *pipeline*, which is
+/// where the defect lived: the old renderer accepted `Motion.x`, cut the clip into
+/// spans at its own keyframe boundaries, spent real filter chains on it, never read
+/// it, and exited 0. A unit test on the transform would have passed against that
+/// bug, because the bug was that nothing called the transform at all.
+///
+/// So this renders. A static source with one white bar at x = 10, and a
+/// `Motion.x` running 0 -> 24 across frames 0..24 — one pixel per frame, so every
+/// frame is an exact integer shift. The source does not move, so the only thing
+/// that can move the bar is the pan, and the last frame's position is checked
+/// against the curve rather than against a hand-written 24.
+///
+/// The keys stop at frame 24 and the last *rendered* frame is 23, so the last
+/// frame's pan is 23 pixels and not 24. That is SPEC C1 rather than a rounding
+/// detail: a 24-frame clip is frames `0..24`, and the key at 24 is the value at the
+/// end of the clip, which is not a frame anybody sees. Writing the assertion as
+/// `10 + 23` and then discovering it was 23 is the shape of the bug this phase
+/// exists to close, in miniature.
+#[test]
+fn a_pan_moves_the_picture_in_a_real_render() {
+    let Some(_) = support::require_ffmpeg() else {
+        return;
+    };
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 32;
+    const BAR_AT: u32 = 10;
+    const FRAMES: i64 = 24;
+
+    let root = support::scratch("pan-render");
+    // Written into the root the decoder will join the asset path onto, which is
+    // not the process's working directory.
+    let source = root.join("src.mkv");
+    // A bar that does not move between frames, so a difference between two
+    // rendered frames can only have come from the transform.
+    support::run_ffmpeg(&[
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("color=c=black:s={WIDTH}x{HEIGHT}:r=24"),
+        "-frames:v",
+        "24",
+        "-vf",
+        &format!("drawbox=x={BAR_AT}:y=0:w=4:h={HEIGHT}:color=white:t=fill"),
+        "-c:v",
+        "ffv1",
+        "-pix_fmt",
+        "yuv420p",
+        &source.display().to_string(),
+    ]);
+
+    let authored = curve(Interp::Linear, vec![k(0, 0.0), k(FRAMES, FRAMES as f64)]);
+    let mut c = clip("c1", "a", 0, FRAMES, 0);
+    c.filters.push(Filter::Motion(Motion {
+        x: Some(authored.clone()),
+        ..Motion::default()
+    }));
+    let rate = fps("24");
+    let film = film_one_asset(
+        "pan",
+        rate,
+        WIDTH,
+        HEIGHT,
+        "src.mkv",
+        rate,
+        vec![track("V1", TrackKind::Video, vec![c])],
+    );
+    let plan = Plan::compile(&film).expect("a plan");
+
+    let view = film_exec::View::scaled((WIDTH, HEIGHT), Scale::FULL, film_exec::Working::Linear);
+    let mut renderer =
+        film_exec::Renderer::new(plan, &root, view, film_exec::DecodeConfig::default());
+    let frames: Vec<film_exec::Canvas> = renderer
+        .frames(Frame(0)..Frame(FRAMES))
+        .expect("a window")
+        .map(|frame| frame.expect("a frame"))
+        .collect();
+    assert_eq!(frames.len() as i64, FRAMES, "every frame was composited");
+
+    // Where is the bar? The brightest column of a row, which is the bar's interior:
+    // limited-range white decodes to 1.0 and black to 0.0, so a threshold of one
+    // half separates them with a wide margin for the 4:2:0 reduction.
+    let bar_at = |canvas: &film_exec::Canvas| -> u32 {
+        let y = HEIGHT / 2;
+        (0..WIDTH)
+            .find(|x| {
+                let index = ((y as usize * WIDTH as usize) + *x as usize) * 3;
+                canvas.working_values()[index] > 0.5
+            })
+            .unwrap_or_else(|| panic!("no bar in frame {}", canvas.timeline.0))
+    };
+
+    // Every frame, against the curve, not just the two ends. One pixel per frame
+    // is a claim that a whole film either keeps or does not.
+    for (local, canvas) in frames.iter().enumerate() {
+        let want = BAR_AT + authored.evaluate(Frame(local as i64)) as u32;
+        assert_eq!(
+            bar_at(canvas),
+            want,
+            "frame {local}: the bar is not where the curve put it"
+        );
+    }
+    assert_ne!(
+        frames[0].checksum(),
+        frames[FRAMES as usize - 1].checksum(),
+        "and the two ends are not the same picture, which is the whole defect"
+    );
+}

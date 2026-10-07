@@ -68,8 +68,8 @@ use film_ir::Frame;
 use film_render::colour::Rgb;
 use serde::{Deserialize, Serialize};
 
-use crate::ExecError;
 use crate::plan::{Layer, Working};
+use crate::ExecError;
 
 /// How one layer is laid onto what is already there.
 ///

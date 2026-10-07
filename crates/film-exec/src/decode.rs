@@ -46,14 +46,14 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
 use film_ir::Frame;
 use film_render::colour::{Rgb, Yuv};
 
 use crate::plan::{Layer, SourceColour};
-use crate::{Canvas, ExecError, Working, tool_path};
+use crate::{tool_path, Canvas, ExecError, Working};
 
 /// The pixel format every decoder produces. Full chroma, 16-bit, planar.
 pub const PIX_FMT: &str = "yuv444p16le";

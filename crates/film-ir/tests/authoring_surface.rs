@@ -468,7 +468,7 @@ fn a_curve_may_leave_the_daylight_locus_where_a_constant_may_not() {
         } }
     })));
     assert!(
-        !issues_with_code(&report, "E038").is_empty() == false,
+        issues_with_code(&report, "E038").is_empty(),
         "a curve that leaves the locus is clamped, not refused: {}",
         report.render()
     );

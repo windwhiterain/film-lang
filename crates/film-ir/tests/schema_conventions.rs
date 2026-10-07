@@ -325,7 +325,7 @@ fn the_blend_mode_list_is_the_enum_and_every_one_of_them_deserialises() {
     let c = conventions();
     let listed = as_strings(&c["blend_modes"]);
 
-    let mut from_enum: Vec<String> = BlendMode::ALL
+    let from_enum: Vec<String> = BlendMode::ALL
         .iter()
         .map(|m| m.name().to_string())
         .collect();

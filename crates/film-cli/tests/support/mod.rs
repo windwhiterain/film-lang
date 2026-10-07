@@ -69,9 +69,17 @@ pub fn text_of(out: &Output) -> String {
 }
 
 /// Stdout parsed as the JSON payload `--json` promises.
+///
+/// Panics with both streams, because a command that failed on the command line
+/// puts the reason on stderr and leaves stdout empty — and a panic that only
+/// quotes the empty half tells the reader nothing.
 pub fn json_of(out: &Output) -> serde_json::Value {
-    serde_json::from_str(&stdout_of(out))
-        .unwrap_or_else(|e| panic!("stdout is not the JSON the flag promises: {e}\n{}", stdout_of(out)))
+    serde_json::from_str(&stdout_of(out)).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not the JSON the flag promises: {e}\n{}",
+            text_of(out)
+        )
+    })
 }
 
 // ---------------------------------------------------------------- documents

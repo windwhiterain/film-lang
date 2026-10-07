@@ -245,12 +245,16 @@ fn append_yuv444p16(canvas: &Canvas, spec: &EncodeSpec, out: &mut Vec<u8>) {
     out.resize(start + count * 6, 0);
     let (luma, chroma) = out[start..].split_at_mut(count * 2);
     let (cb_plane, cr_plane) = chroma.split_at_mut(count * 2);
-    // One iterator across the three planes and the interleaved source, so a
-    // destination cannot be indexed differently from the pixel it belongs to.
+    // Indexed as `[u8; 2]` rather than as a `&mut [u8]` of length two, so each
+    // plane sample is one store of a whole sample instead of a `copy_from_slice`
+    // whose length the optimiser cannot see without checking it.
+    let (luma, _) = luma.as_chunks_mut::<2>();
+    let (cb_plane, _) = cb_plane.as_chunks_mut::<2>();
+    let (cr_plane, _) = cr_plane.as_chunks_mut::<2>();
     for (((luma_pair, cb_pair), cr_pair), rgb) in luma
-        .chunks_exact_mut(2)
-        .zip(cb_plane.chunks_exact_mut(2))
-        .zip(cr_plane.chunks_exact_mut(2))
+        .iter_mut()
+        .zip(cb_plane.iter_mut())
+        .zip(cr_plane.iter_mut())
         .zip(canvas.rgb.chunks_exact(3))
     {
         let yuv = matrix.rgb_to_yuv(Rgb {
@@ -258,9 +262,9 @@ fn append_yuv444p16(canvas: &Canvas, spec: &EncodeSpec, out: &mut Vec<u8>) {
             g: working.encode(rgb[1]),
             b: working.encode(rgb[2]),
         });
-        luma_pair.copy_from_slice(&code16(range.encode_luma(yuv.y)));
-        cb_pair.copy_from_slice(&code16(range.encode_chroma(yuv.cb)));
-        cr_pair.copy_from_slice(&code16(range.encode_chroma(yuv.cr)));
+        *luma_pair = code16(range.encode_luma(yuv.y));
+        *cb_pair = code16(range.encode_chroma(yuv.cb));
+        *cr_pair = code16(range.encode_chroma(yuv.cr));
     }
 }
 

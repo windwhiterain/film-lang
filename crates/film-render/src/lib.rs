@@ -59,5 +59,11 @@ pub enum RenderError {
     Io(#[from] std::io::Error),
 }
 
-pub use animate::{Lowered, Span, is_exact_in_span, localize, lower_curve, union_spans};
-pub use graph::{RenderPlan, Segment, escape_filter_path, plan, render};
+pub use animate::{
+    Expr, Lowered, MAX_TOKENS, Span, expression, is_exact_in_span, literal, localize, lower_curve,
+    rebase, union_spans,
+};
+pub use graph::{
+    PEAK_BUDGET_MB, RenderPlan, RenderReport, Segment, chains_per_pass, escape_filter_path,
+    predicted_peak_mb, plan, render,
+};

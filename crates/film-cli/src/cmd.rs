@@ -14,6 +14,32 @@ use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------- helpers
 
+/// Removes a render plan's scratch filtergraph when the command is done.
+///
+/// `run` reports on the render through the gate, and every step in between can
+/// fail, so cleanup at the end of the function would be cleanup that only
+/// happens when nothing went wrong. A guard makes the file's lifetime the
+/// block's, which is the same hand-rolled pattern the test helpers use.
+struct ScriptGuard(Option<PathBuf>);
+
+impl ScriptGuard {
+    /// Takes the path rather than a plan: a completed render reports one, but a
+    /// multi-pass render has already removed its own per-pass filtergraphs by
+    /// the time it reports, and the guard's job is only to catch the paths that
+    /// are still there.
+    fn new(p: &std::path::Path) -> Self {
+        Self(Some(p.to_path_buf()))
+    }
+}
+
+impl Drop for ScriptGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Parse a time in whichever frame rate this field is counted in.
 fn t(raw: &str, fps: Fps, what: &str) -> Result<Frame, CliError> {
     film_ir::parse_time(raw, fps).map_err(|e| {
@@ -820,10 +846,15 @@ pub fn run(a: &RunArgs, fallback: &Path, out: &Out) -> Result<(), CliError> {
             ),
             json!({"ok": true, "phase": "plan", "rendered": false, "plan": plan.to_json()}),
         );
+        plan.remove_script();
         return Ok(());
     }
 
+    // The scratch filtergraph is only needed while the plan is being shown;
+    // `render` below writes its own for the ffmpeg it is about to start.
+    plan.remove_script();
     let done = film_render::render(&film, &root, &dest, &workdir)?;
+    let _script = ScriptGuard::new(&done.filter_script);
 
     if a.skip_gate {
         out.ok(
@@ -1073,12 +1104,12 @@ pub fn asset(a: &AssetCmd, path: &Path, root: &Path, out: &Out) -> Result<(), Cl
                 out.ok(human, json!({"id": id, "shots": x.shots}));
             }
             AssetCmd::Rights(r) => {
-                let x = f
+                let i = f
                     .assets
-                    .iter_mut()
-                    .find(|x| x.id == r.id)
+                    .iter()
+                    .position(|x| x.id == r.id)
                     .ok_or_else(|| CliError::Usage(format!("no asset `{}`", r.id)))?;
-                let e = x.rights.get_or_insert_with(Rights::default);
+                let e = f.assets[i].rights.get_or_insert_with(Rights::default);
                 if let Some(v) = r.source.clone() {
                     e.source = Some(v);
                 }
@@ -1091,7 +1122,15 @@ pub fn asset(a: &AssetCmd, path: &Path, root: &Path, out: &Out) -> Result<(), Cl
                 if let Some(v) = r.note.clone() {
                     e.note = Some(v);
                 }
-                out.ok(format!("rights recorded for `{}`", r.id), &x.rights);
+                // Recorded in memory, then persisted. A provenance edit that
+                // reports success without reaching the disk is worse than one
+                // that fails: the caller walks away believing the cut is
+                // defensible while `check` keeps raising W002 on the same asset.
+                project::save(&f, path)?;
+                out.ok(
+                    format!("rights recorded for `{}`", r.id),
+                    &f.assets[i].rights,
+                );
             }
             _ => unreachable!(),
         }
@@ -2235,6 +2274,7 @@ pub fn plan(a: &OutputArgs, path: &Path, root: &Path, out: &Out) -> Result<(), C
     let f = project::load(path)?;
     let dest = a.output.clone().unwrap_or_else(|| default_out("final.mp4"));
     let p = film_render::plan(&f, root, &dest, &project::workdir(root))?;
+    let _script = ScriptGuard::new(&p.filter_script);
     out.ok(
         format!(
             "{} frame(s), {:.2}s\n{}",
@@ -2254,12 +2294,14 @@ pub fn render(a: &OutputArgs, path: &Path, root: &Path, out: &Out) -> Result<(),
         return plan(a, path, root, out);
     }
     let p = film_render::render(&f, root, &dest, &project::workdir(root))?;
+    let _script = ScriptGuard::new(&p.filter_script);
     out.ok(
         format!(
-            "rendered {} — {} frames ({:.2}s)\nnext: film-lang gate --output {}",
+            "rendered {} — {} frames ({:.2}s) in {} pass(es)\nnext: film-lang gate --output {}",
             dest.display(),
             p.total_frames.0,
             p.duration_secs,
+            p.passes,
             dest.display()
         ),
         json!({
@@ -2267,6 +2309,8 @@ pub fn render(a: &OutputArgs, path: &Path, root: &Path, out: &Out) -> Result<(),
             "output": dest.display().to_string(),
             "total_frames": p.total_frames.0,
             "duration_secs": p.duration_secs,
+            "passes": p.passes,
+            "max_filter_chains": p.max_chains,
             "warnings": p.warnings,
         }),
     );
@@ -2455,4 +2499,148 @@ pub fn doctor(out: &Out) -> Result<(), CliError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use film_ir::{Film, MediaInfo, MediaKind};
+
+    /// A scratch project directory, removed when the test ends.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("film-cli-{tag}"));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).expect("temp dir");
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const FPS: Fps = Fps { num: 24, den: 1 };
+
+    /// One asset with no rights, which is the state W002 fires on.
+    fn unprovenanced_asset() -> Asset {
+        Asset {
+            id: "a1".into(),
+            path: "media/a1.mp4".into(),
+            media: MediaInfo {
+                duration: 10.0,
+                kind: MediaKind::Video,
+                width: Some(1920),
+                height: Some(1080),
+                fps: FPS,
+                video_codec: Some("h264".into()),
+                pix_fmt: None,
+                has_audio: Some(true),
+                audio_codec: Some("aac".into()),
+                audio_channels: Some(2),
+                sample_rate: Some(48_000),
+                size_bytes: None,
+            },
+            rights: None,
+            shots: vec![],
+            frames: None,
+        }
+    }
+
+    /// `asset rights` has to reach the disk, not just the in-memory document.
+    ///
+    /// The failure it guards against is silent rather than loud: the command
+    /// exits 0 and prints back the provenance it was handed, so a script
+    /// carrying on downstream believes the cut is defensible, while the file is
+    /// never rewritten and the next `check` still raises W002 on that asset.
+    /// Asserting on the `Film` the command mutated would pass even with the
+    /// bug, so the document is read back from disk and the rights are taken
+    /// from that copy.
+    #[test]
+    fn asset_rights_persists_to_disk() {
+        let dir = TempDir::new("rights-persist");
+        let path = dir.path().join("cut.film");
+
+        let mut seed = Film::new("rights", FPS, 1920, 1080);
+        seed.assets.push(unprovenanced_asset());
+        project::save(&seed, &path).expect("seed the document");
+
+        asset(
+            &AssetCmd::Rights(RightsArgs {
+                id: "a1".into(),
+                source: Some("https://example.com/cliff".into()),
+                license: Some("CC-BY-4.0".into()),
+                attribution: Some("A. Director".into()),
+                note: Some("frames 0-240".into()),
+            }),
+            &path,
+            dir.path(),
+            &Out::new(false),
+        )
+        .expect("asset rights should succeed");
+
+        // Re-read from disk. This step is the test.
+        let on_disk = project::load(&path).expect("reload the document");
+        let rights = on_disk
+            .asset("a1")
+            .and_then(|x| x.rights.as_ref())
+            .expect("rights must be present in the file on disk");
+        assert_eq!(
+            rights.source.as_deref(),
+            Some("https://example.com/cliff")
+        );
+        assert_eq!(rights.license.as_deref(), Some("CC-BY-4.0"));
+        assert_eq!(rights.attribution.as_deref(), Some("A. Director"));
+        assert_eq!(rights.note.as_deref(), Some("frames 0-240"));
+
+        // And the ledger warning the command exists to silence is really gone,
+        // rather than merely reported as recorded.
+        let report = film_ir::validate(&on_disk);
+        assert!(
+            !report.issues.iter().any(|i| i.code == "W002"),
+            "W002 should not survive a recorded provenance: {:?}",
+            report.issues,
+        );
+    }
+
+    /// A rights edit that names an asset that is not there must fail rather
+    /// than quietly write a document nobody asked for.
+    #[test]
+    fn asset_rights_rejects_unknown_asset() {
+        let dir = TempDir::new("rights-missing");
+        let path = dir.path().join("cut.film");
+
+        let mut seed = Film::new("rights", FPS, 1920, 1080);
+        seed.assets.push(unprovenanced_asset());
+        project::save(&seed, &path).expect("seed the document");
+        let before = std::fs::read_to_string(&path).expect("read");
+
+        let err = asset(
+            &AssetCmd::Rights(RightsArgs {
+                id: "nope".into(),
+                source: Some("https://example.com/cliff".into()),
+                license: None,
+                attribution: None,
+                note: None,
+            }),
+            &path,
+            dir.path(),
+            &Out::new(false),
+        )
+        .expect_err("an unknown asset id must not succeed");
+
+        assert_eq!(err.kind(), "usage");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            before,
+            "a failed edit must leave the document untouched",
+        );
+    }
 }

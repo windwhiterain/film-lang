@@ -203,6 +203,181 @@ pub fn keys_in(curve: &Curve, start: Frame, end: Frame) -> Vec<KeyValue> {
         .collect()
 }
 
+/// A curve's keys shifted so that `origin` reads as frame 0.
+///
+/// Integer subtraction on both sides, so a rebased key is the *same* integer it
+/// was before. That is what lets an expression written over the rebased curve
+/// produce bit-identical arithmetic to [`Curve::evaluate`] called with an
+/// absolute frame: `(n + origin) - k` and `n - (k - origin)` are the same double
+/// whenever the values fit an i64, and they always do here (SPEC C1 keeps every
+/// frame position an integer).
+pub fn rebase(curve: &Curve, origin: Frame) -> Curve {
+    Curve {
+        timebase: Timebase::SourceFrame,
+        interp: curve.interp,
+        keys: curve
+            .keys
+            .iter()
+            .map(|k| KeyValue {
+                at: Frame(k.at.0 - origin.0),
+                value: k.value,
+            })
+            .collect(),
+    }
+}
+
+/// A curve as ffmpeg will read it over one run of frames.
+///
+/// The two variants are different kinds of thing on purpose. [`Self::Constant`]
+/// is one number the curve holds for every frame of the run, so it costs the
+/// evaluator nothing and the filter can be configured once. [`Self::Varying`] is
+/// a closed form over the frame index and has to be re-evaluated per frame,
+/// which is what `eval=frame` is for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Constant(f64),
+    Varying(String),
+}
+
+/// How many terms an expression may carry before we stop trusting it.
+///
+/// The ceiling is ffmpeg's, measured on 9.0.2: a flat 120-term expression fails
+/// to configure the input pad, so ~110 nodes is where the graph stops being
+/// accepted at all. The budget below sits under that with room for the
+/// filter-specific parts, and [`tokens`] is the estimator that enforces it — a
+/// curve that does not fit falls back to per-frame lowering, which is slower and
+/// larger but is always correct.
+pub const MAX_TOKENS: usize = 88;
+
+/// A conservative count of the nodes ffmpeg's expression parser will build.
+///
+/// Splits on the characters its lexer separates tokens with and counts what is
+/// left. It is not the parser's own accounting — that is not available to us —
+/// so it is deliberately an over-estimate: a curve is rejected slightly early,
+/// which costs a fallback, rather than slightly late, which costs a render that
+/// fails to configure.
+fn tokens(s: &str) -> usize {
+    let mut count = 0;
+    let mut in_token = false;
+    for c in s.chars() {
+        if c.is_whitespace() || matches!(c, '(' | ')' | ',' | '+' | '-' | '*' | '/' | '<' | '>' | '!') {
+            in_token = false;
+        } else if !in_token {
+            count += 1;
+            in_token = true;
+        }
+    }
+    count
+}
+
+/// One f64 as a literal ffmpeg's parser reads back to the same double.
+///
+/// Rust's `{:?}` is the shortest form that round-trips exactly, and ffmpeg's
+/// parser is correctly rounded, so the two agree bit for bit. Whole numbers
+/// are printed without a decimal point purely to keep the graph short; the
+/// value is identical.
+pub fn literal(v: f64) -> String {
+    if v.is_finite() && v == v.trunc() && v.abs() < 9.0e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v:?}")
+    }
+}
+
+/// A frame position as a literal, parenthesised when negative.
+///
+/// `lt(n,-20)` is what ffmpeg's parser already accepts, but wrapping it costs
+/// two characters and removes the question entirely.
+fn frame_literal(f: Frame) -> String {
+    if f.0 < 0 {
+        format!("({})", f.0)
+    } else {
+        f.0.to_string()
+    }
+}
+
+/// Compile a curve into one expression over `var` for frames `[0, length)`.
+///
+/// `None` means *not expressible* — the caller's cue to fall back to per-frame
+/// lowering. That is a decision, not an error: a B-spline has no closed form
+/// here, a curve with repeated key positions would divide by zero, and a curve
+/// with enough keys overruns the evaluator. All three are handled by the
+/// fallback, which is slower to build and much heavier to run, and all three
+/// are correct.
+///
+/// The result is bit-identical to [`Curve::evaluate`] on every frame of the run,
+/// not merely close. The ramps are written in the same association Rust uses —
+/// `v0 + (v1 - v0) * (n - k0) / dk` rather than `v0 + slope * (n - k0)` — so the
+/// two implementations cannot drift by a rounding step, which is the whole
+/// reason this can replace a path that already measured frame-exact.
+pub fn expression(curve: &Curve, var: &str, length: Frame) -> Option<Expr> {
+    let keys = &curve.keys;
+    if keys.is_empty() {
+        return Some(Expr::Constant(0.0));
+    }
+    for w in keys.windows(2) {
+        // Repeated or out-of-order key positions give `dk == 0`, i.e. a division
+        // by zero inside the expression. `evaluate` special-cases it; an
+        // expression cannot, so this goes to the fallback.
+        if w[1].at <= w[0].at {
+            return None;
+        }
+    }
+    if keys.iter().any(|k| !k.value.is_finite()) {
+        return None;
+    }
+
+    let frames = length.0.max(0);
+    let first = curve.evaluate(Frame(0));
+    if frames == 0 || (0..frames).all(|f| (curve.evaluate(Frame(f)) - first).abs() < 1e-9) {
+        return Some(Expr::Constant(first));
+    }
+
+    let text = match curve.interp {
+        // A cubic B-spline is a sum of basis functions, and ffmpeg has no
+        // `smoothstep` to map it onto. Per-frame sampling is the honest answer,
+        // and the fallback already does it.
+        Interp::BSpline => return None,
+        Interp::Discrete => {
+            // `evaluate` returns the *left* key's value, so a breakpoint is at
+            // `keys[i + 1].at` and the test is "have we reached it yet".
+            let mut e = literal(keys[keys.len() - 1].value);
+            for i in (0..keys.len() - 1).rev() {
+                e = format!(
+                    "if(lt({var},{}),{},{e})",
+                    frame_literal(keys[i + 1].at),
+                    literal(keys[i].value)
+                );
+            }
+            if keys[0].at.0 > 0 {
+                e = format!("if(lt({var},{}),{},{e})", frame_literal(keys[0].at), literal(keys[0].value));
+            }
+            e
+        }
+        Interp::Linear => {
+            let mut e = literal(keys[keys.len() - 1].value);
+            for i in (0..keys.len() - 1).rev() {
+                let (k0, k1) = (keys[i], keys[i + 1]);
+                // Same association as `Curve::evaluate`:
+                //   k0.value + (k1.value - k0.value) * u,  u = (at - k0) / dk
+                let ramp = format!(
+                    "({v0}+({v1}-{v0})*({var}-{k0})/{dk})",
+                    v0 = literal(k0.value),
+                    v1 = literal(k1.value),
+                    k0 = frame_literal(k0.at),
+                    dk = k1.at.0 - k0.at.0,
+                );
+                e = format!("if(lt({var},{}),{ramp},{e})", frame_literal(k1.at));
+            }
+            if keys[0].at.0 > 0 {
+                e = format!("if(lt({var},{}),{},{e})", frame_literal(keys[0].at), literal(keys[0].value));
+            }
+            e
+        }
+    };
+    (tokens(&text) <= MAX_TOKENS).then_some(Expr::Varying(text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

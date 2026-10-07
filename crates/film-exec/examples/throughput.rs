@@ -31,6 +31,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use film_exec::blend::{BlendMode, Paint, paint_into};
+use film_exec::colour::bilinear_sample;
 use film_exec::decode::{DecodeConfig, Decoder, RawFrame, to_working};
 use film_exec::encode::{EncodeSpec, Encoder, to_yuv444p16};
 use film_exec::geom::{Placed, Transform};
@@ -38,7 +39,8 @@ use film_exec::grade::Grade;
 use film_exec::plan::{Layer, Plan, SourceColour};
 use film_exec::{Canvas, Renderer, Scale, View, Working};
 use film_ir::{
-    Asset, Clip, Film, Fps, Frame, MediaInfo, MediaKind, Track, TrackKind,
+    Asset, Clip, Curve, Film, Filter, Fps, Frame, Interp, KeyValue, MediaInfo, MediaKind,
+    Motion, Timebase, Track, TrackKind, Transition,
 };
 
 const RATE: &str = "24";
@@ -49,6 +51,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("child") {
         child(&args[1..]);
+        return;
+    }
+    if args.first().map(String::as_str) == Some("verify") {
+        verify(PathBuf::from(&args[1]));
         return;
     }
     match film_exec::tool_path("ffmpeg") {
@@ -63,6 +69,7 @@ fn main() {
     println!("{} threads, release profile", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0));
 
     stage_table(&dir);
+    draw_ablation(&dir);
     area_sweep(&dir);
     frames_sweep(&dir);
     layers_sweep(&dir);
@@ -139,6 +146,131 @@ fn row(name: &str, total: Duration, frames: u64, pixels: u64) {
         ms / frames as f64,
         (pixels * frames) as f64 / 1.0e6 / total.as_secs_f64().max(1e-9)
     );
+}
+
+// ===========================================================================
+// Pixel proof
+// ===========================================================================
+
+/// Render one deliberately awkward film and print hashes of its pixels.
+///
+/// The point is that "no pixels changed" has to be checked over something that
+/// exercises the code being optimised, not over an identity transform. This
+/// film has an animated pan, zoom and rotation (so the per-pixel geometry is
+/// doing real work and the rotated corner is genuinely uncovered), a grade, a
+/// twelve-frame dissolve (so a frame has two live layers and a partial blend
+/// weight), and a static rotation on the second clip.
+///
+/// Two hashes, because they fail differently:
+/// * `CANVAS_HASH` is over the raw `f32` bits of every composited canvas, so it
+///   pins the arithmetic and is sensitive to one bit changing anywhere.
+/// * `FILE_HASH` is over the encoded bytes, so it also pins the write boundary.
+fn verify(dir: PathBuf) {
+    let (w, h) = (320u32, 180u32);
+    let fps: Fps = RATE.parse().expect("a rate");
+    let root = dir.join("verify");
+    let _ = std::fs::create_dir_all(&root);
+    let name = format!("src_{w}x{h}.mkv");
+    make_source(&root, &name, 72, w, h);
+
+    let key = |at: i64, value: f64| KeyValue { at: Frame(at), value };
+    let curve = |interp: Interp, keys: Vec<KeyValue>| {
+        Curve::new(Timebase::Timeline, interp, keys)
+    };
+
+    let mut first = clip_on(0, 72, 0);
+    first.filters.push(Filter::Motion(Motion {
+        x: Some(curve(Interp::Linear, vec![key(0, -12.0), key(72, 14.0)])),
+        y: Some(curve(Interp::Linear, vec![key(0, 6.0), key(72, -9.0)])),
+        scale: Some(curve(Interp::Linear, vec![key(0, 1.0), key(36, 1.45), key(72, 1.0)])),
+        rotate: Some(curve(Interp::Linear, vec![key(0, 0.0), key(72, 23.5)])),
+        crop: None,
+    }));
+    first.filters.push(Filter::ColorAdjust {
+        brightness: Some(0.03),
+        contrast: Some(1.18),
+        saturation: Some(0.82),
+        gamma: None,
+    });
+
+    let mut second = clip_on(0, 72, 60);
+    second.transition_in = Some(Transition::Dissolve { frames: Frame(12) });
+    second.filters.push(Filter::Rotate { degrees: 45.0 });
+
+    let mut film = Film::new("verify", fps, w, h);
+    film.assets.push(asset(&name, fps, w, h, 72));
+    film.tracks.push(Track {
+        id: "V1".to_string(),
+        kind: TrackKind::Video,
+        muted: false,
+        clips: vec![first, second],
+    });
+    let frames = 132u64;
+
+    let plan = Plan::compile(&film).expect("a valid plan");
+    let view = View::scaled((w, h), Scale::FULL, plan.working);
+    let mut renderer = Renderer::new(plan.clone(), &root, view.clone(), DecodeConfig::default());
+
+    let mut canvas_hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut count = 0u64;
+    for frame in renderer
+        .frames(Frame(0)..Frame(frames as i64))
+        .expect("a window")
+    {
+        let canvas = frame.expect("a frame");
+        for value in &canvas.rgb {
+            for byte in value.to_bits().to_le_bytes() {
+                canvas_hash ^= byte as u64;
+                canvas_hash = canvas_hash.wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        count += 1;
+    }
+    let mut renderer = Renderer::new(plan, &root, view.clone(), DecodeConfig::default());
+    let out = root.join("verify.mp4");
+    let spec = EncodeSpec::new(w, h, fps);
+    let mut encoder = Encoder::open(&out, &spec).expect("an encoder");
+    for frame in renderer
+        .frames(Frame(0)..Frame(frames as i64))
+        .expect("a window")
+    {
+        encoder
+            .write(&frame.expect("a frame"))
+            .expect("a written frame");
+    }
+    encoder.finish().expect("a finished encode");
+    let bytes = std::fs::read(&out).expect("the encoded file");
+
+    println!("FRAMES={count}");
+    println!("CANVAS_HASH={canvas_hash}");
+    println!("FILE_HASH={:x}", fnv1a(&bytes));
+    println!("FILE_BYTES={}", bytes.len());
+}
+
+fn clip_on(src_in: i64, src_out: i64, at: i64) -> Clip {
+    Clip {
+        id: format!("c{at}"),
+        asset: "a".to_string(),
+        src_in: Frame(src_in),
+        src_out: Frame(src_out),
+        at: Frame(at),
+        speed: 1.0,
+        speed_curve: None,
+        transition_in: None,
+        filters: Vec::new(),
+        caption: None,
+        intent: None,
+        evidence: None,
+    }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
 }
 
 // ===========================================================================
@@ -375,6 +507,128 @@ fn encode_parts(root: &Path, _film: &Film, frames: u64, w: u32, h: u32) -> (Dura
     });
 
     (convert, write)
+}
+
+// ===========================================================================
+// Ablation: what inside geom::draw is the time?
+// ===========================================================================
+
+/// Take `geom::draw`'s per-pixel loop apart by switching parts of it off.
+///
+/// `draw` is 69% of composite and 43% of a delivery frame, so it is worth
+/// knowing *which* of its two jobs is slow: the per-pixel geometry (an affine
+/// preimage, a footprint that does not depend on the pixel at all, and an edge
+/// test) or the resampling (three bilinear taps, one per channel plane).
+///
+/// This replicates the loop rather than editing `geom.rs`, because a shipped
+/// change would hide the number being asked for. It uses only the public
+/// methods `draw` itself calls, and the sampling replication is exactly
+/// `Sampler::sample`'s bilinear branch, which is the branch an identity
+/// transform on a same-size canvas takes.
+fn draw_ablation(dir: &Path) {
+    println!("\n================ ablation of geom::draw's per-pixel loop ================");
+    let (w, h) = CANVAS;
+    let frames = 120u64;
+    let root = dir.join("ablate");
+    let _ = std::fs::create_dir_all(&root);
+    let name = format!("src_{w}x{h}.mkv");
+    make_source(&root, &name, 30, w, h);
+    let film = film_for(&name, w, h, 30, 1);
+    let plan = Plan::compile(&film).expect("a valid plan");
+    let raw = decode_frame(&root, &plan.layers[0], w, h);
+
+    let picture = (w, h);
+    let (width, height) = (w as usize, h as usize);
+    let pixels = width * height;
+    let mut interleaved = vec![0.0f32; pixels * 3];
+    to_working(&raw, SourceColour::default(), Working::Linear, &mut interleaved);
+    // `Placed::split_into_planes` de-interleaves once into three planes; the
+    // planes are private, so this makes its own copies of the same layout.
+    let mut planes = [
+        vec![0.0f32; pixels],
+        vec![0.0f32; pixels],
+        vec![0.0f32; pixels],
+    ];
+    for (i, triple) in interleaved.chunks_exact(3).enumerate() {
+        planes[0][i] = triple[0];
+        planes[1][i] = triple[1];
+        planes[2][i] = triple[2];
+    }
+    let placement = Transform::identity(picture)
+        .place(picture, picture)
+        .expect("an identity placement covers the canvas");
+
+    // `Sampler::sample`'s bilinear branch, verbatim in arithmetic.
+    let sample = |plane: &[f32], ix: f32, iy: f32| -> f32 {
+        let last_y = height as f32 - 1.0;
+        let floor = iy.floor();
+        let fraction = iy - floor;
+        let low = floor.clamp(0.0, last_y) as usize;
+        let high = (floor + 1.0).clamp(0.0, last_y) as usize;
+        let low_row = &plane[low * width..(low + 1) * width];
+        let high_row = &plane[high * width..(high + 1) * width];
+        let low_sample = bilinear_sample(low_row, ix);
+        low_sample + (bilinear_sample(high_row, ix) - low_sample) * fraction
+    };
+
+    let run = |geometry: bool, channels: usize| {
+        let mut out = vec![0.0f32; pixels * 3];
+        let mut covered = 0usize;
+        for _ in 0..frames {
+            for y in 0..height {
+                for x in 0..width {
+                    let (cx, cy) = (x as f32, y as f32);
+                    let (sx, sy) = placement.preimage(cx + 0.5, cy + 0.5);
+                    let (hx, hy) = placement.footprint();
+                    if geometry && !placement.touches_source(sx, sy, hx, hy) {
+                        continue;
+                    }
+                    let (ix, iy) = (sx - 0.5, sy - 0.5);
+                    let at = (width * y + x) * 3;
+                    for channel in 0..channels {
+                        out[at + channel] = sample(&planes[channel], ix, iy);
+                    }
+                    covered += 1;
+                }
+            }
+        }
+        std::hint::black_box(covered);
+        std::hint::black_box(&out);
+    };
+
+    println!("{:<40} {:>10} {:>12}", "loop body", "ms/frame", "share of full");
+    println!("{}", "-".repeat(66));
+    let a = time(|| run(true, 0)).as_secs_f64() * 1000.0 / frames as f64;
+    let b = time(|| run(true, 1)).as_secs_f64() * 1000.0 / frames as f64;
+    let c = time(|| run(true, 3)).as_secs_f64() * 1000.0 / frames as f64;
+    println!("{:<40} {a:>10.2} {:>11.1}%", "geometry only (no sampling)", a / c * 100.0);
+    println!("{:<40} {b:>10.2} {:>11.1}%", "geometry + 1 channel tap", b / c * 100.0);
+    println!("{:<40} {c:>10.2} {:>11.1}%", "geometry + 3 channel taps (full)", 100.0);
+    println!("{}", "-".repeat(66));
+    println!(
+        "geometry math          {:>8.2} ms/frame ({:>5.1}% of the full loop)",
+        a,
+        a / c * 100.0
+    );
+    println!(
+        "3 taps of sampling     {:>8.2} ms/frame ({:>5.1}%)",
+        c - a,
+        (c - a) / c * 100.0
+    );
+    println!(
+        "first channel tap      {:>8.2} ms/frame ({:>5.1}%)",
+        b - a,
+        (b - a) / c * 100.0
+    );
+    println!(
+        "second and third taps  {:>8.2} ms/frame ({:>5.1}%)",
+        c - b,
+        (c - b) / c * 100.0
+    );
+    println!();
+    println!("footprint() and preimage() are both per-pixel here, and both are");
+    println!("invariant-or-affine in the pixel: the 'geometry only' row is the");
+    println!("upper bound on what hoisting them could possibly buy.");
 }
 
 // ===========================================================================

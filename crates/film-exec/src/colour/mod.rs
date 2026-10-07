@@ -19,7 +19,7 @@
 //! and not the compositor's. A 4:2:0 path would have to answer the siting
 //! question in a second place, and two places that can answer it is one too many.
 //!
-//! The suite in `crates/film-render/tests/colour.rs` pins all of this against
+//! The suite in `crates/film-exec/tests/colour.rs` pins all of this against
 //! closed-form values derived on paper, not against another implementation and not
 //! against ffmpeg. That is the point of the module: since Phase 1 there is no
 //! oracle left behind us, so a wrong coefficient can no longer be discovered by

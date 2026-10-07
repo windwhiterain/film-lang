@@ -12,7 +12,7 @@
 //! the integer midpoint inside [`delay_millis`] cannot drift towards a tie.
 //! Both are documented on the functions themselves, with the reason.
 
-use film_render::numeric::{self, Finish, Fps};
+use film_exec::numeric::{self, Finish, Fps};
 
 /// Rates that actually occur, plus the odd ones that expose integer arithmetic.
 const RATES: [Fps; 8] = [

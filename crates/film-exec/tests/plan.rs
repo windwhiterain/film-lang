@@ -1,0 +1,349 @@
+//! The plan: a pure, serialisable compilation of the IR.
+//!
+//! Pinned here:
+//!
+//! * z-order comes from track order, not from "the first video track" — the habit
+//!   the old renderer had, which meant a second video track was invisible.
+//! * Compilation touches no file. A plan for a film whose assets do not exist
+//!   compiles, which is what makes `--plan-only` a dry run.
+//! * Anything this phase does not implement is an error. A dissolve that silently
+//!   became a hard cut, or a motion curve that quietly did nothing, is the defect
+//!   class this project exists to stop.
+
+mod support;
+
+use film_exec::{ExecError, Plan};
+use film_ir::{Clip, Frame, TrackKind, Transition};
+use support::{clip, film_one_asset, fps, track};
+
+fn fps24() -> film_ir::Fps {
+    fps("24")
+}
+
+#[test]
+fn z_order_is_track_order_not_the_first_video_track() {
+    // Three tracks, three clips, all at frame 0. The old renderer took the track
+    // with the most clips and rendered that one; this must keep all three, painted
+    // in declared order.
+    let film = film_one_asset(
+        "z",
+        fps24(),
+        64,
+        64,
+        "src.mkv",
+        fps24(),
+        vec![
+            track("V1", TrackKind::Video, vec![clip("bottom", "a", 0, 24, 0)]),
+            track("V2", TrackKind::Video, vec![clip("middle", "a", 0, 24, 0)]),
+            track("V3", TrackKind::Video, vec![clip("top", "a", 0, 24, 0)]),
+        ],
+    );
+    let plan = Plan::compile(&film).expect("a valid film");
+    assert_eq!(
+        plan.layers.len(),
+        3,
+        "every video track contributes a layer"
+    );
+    let ids: Vec<&str> = plan.layers.iter().map(|l| l.clip_id.as_str()).collect();
+    assert_eq!(ids, vec!["bottom", "middle", "top"]);
+    let zs: Vec<u32> = plan.layers.iter().map(|l| l.z).collect();
+    assert_eq!(zs, vec![0, 1, 2]);
+    assert_eq!(plan.total_frames(), Frame(24));
+}
+
+#[test]
+fn compilation_touches_no_files() {
+    // Every asset path here does not exist. A plan is a pure function of the IR,
+    // so this must compile — otherwise `--plan-only` would be a test of whether
+    // somebody happened to leave the footage on this machine.
+    let film = film_one_asset(
+        "pure",
+        fps24(),
+        64,
+        64,
+        "no/such/file.mkv",
+        fps24(),
+        vec![track(
+            "V1",
+            TrackKind::Video,
+            vec![clip("c1", "a", 0, 24, 0)],
+        )],
+    );
+    let plan = Plan::compile(&film).expect("a plan does not need the file");
+    assert_eq!(
+        plan.layers[0].asset_path, "no/such/file.mkv",
+        "the path is kept verbatim"
+    );
+    assert_eq!(plan.canvas, (64, 64));
+    assert_eq!(
+        plan.working,
+        film_exec::plan::Working::Linear,
+        "SPEC §3's default"
+    );
+}
+
+#[test]
+fn a_plan_round_trips_through_json() {
+    let film = film_one_asset(
+        "json",
+        fps("24000/1001"),
+        1280,
+        720,
+        "src.mkv",
+        fps("25"),
+        vec![track(
+            "V1",
+            TrackKind::Video,
+            vec![
+                {
+                    let mut c = clip("c1", "a", 12, 60, 0);
+                    c.speed = 0.5;
+                    c
+                },
+                clip("c2", "a", 60, 100, 96),
+            ],
+        )],
+    );
+    let plan = Plan::compile(&film).expect("a valid film");
+    let json = serde_json::to_string_pretty(&plan).expect("a plan is serialisable");
+    assert!(
+        json.contains("\"num\": 524288"),
+        "0.5 as an exact rational: {json}"
+    );
+    assert!(json.contains("24000/1001"), "the frame rate stays readable");
+    let back: Plan = serde_json::from_str(&json).expect("a plan is deserialisable");
+    assert_eq!(back, plan);
+}
+
+#[test]
+fn a_dissolve_is_an_error_rather_than_a_quiet_hard_cut() {
+    let mut c: Clip = clip("c2", "a", 24, 48, 24);
+    c.transition_in = Some(Transition::Dissolve { frames: Frame(12) });
+    let film = film_one_asset(
+        "dissolve",
+        fps24(),
+        64,
+        64,
+        "src.mkv",
+        fps24(),
+        vec![track(
+            "V1",
+            TrackKind::Video,
+            vec![clip("c1", "a", 0, 24, 0), c],
+        )],
+    );
+    let error = match Plan::compile(&film) {
+        Ok(_) => panic!("a dissolve must not silently become a hard cut"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(error, ExecError::Unimplemented { .. }),
+        "{error:?}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("transition"), "{text}");
+    assert!(
+        text.contains("Phase 3"),
+        "the error says who owns it: {text}"
+    );
+}
+
+#[test]
+fn a_clip_filter_is_an_error_rather_than_a_dropped_chain() {
+    let mut c = clip("c1", "a", 0, 24, 0);
+    c.filters.push(film_ir::Filter::Rotate { degrees: 90.0 });
+    let film = film_one_asset(
+        "filter",
+        fps24(),
+        64,
+        64,
+        "src.mkv",
+        fps24(),
+        vec![track("V1", TrackKind::Video, vec![c])],
+    );
+    let error = match Plan::compile(&film) {
+        Ok(_) => panic!("a filter must not be silently ignored"),
+        Err(e) => e,
+    };
+    assert!(error.to_string().contains("Phase 4"), "{error}");
+}
+
+#[test]
+fn a_caption_track_is_an_error_rather_than_an_invisible_layer() {
+    let mut c = clip("cap", "a", 0, 24, 0);
+    c.asset = String::new();
+    c.caption = Some(film_ir::CaptionBody {
+        text: "hello".into(),
+        style: None,
+    });
+    let film = film_one_asset(
+        "caption",
+        fps24(),
+        64,
+        64,
+        "src.mkv",
+        fps24(),
+        vec![track("T1", TrackKind::Caption, vec![c])],
+    );
+    let error = match Plan::compile(&film) {
+        Ok(_) => panic!("a caption track must not be dropped silently"),
+        Err(e) => e,
+    };
+    assert!(error.to_string().contains("Phase 6"), "{error}");
+}
+
+#[test]
+fn audio_is_reported_rather_than_silently_missing() {
+    // The output of this phase has no audio stream. The plan says so, so a caller
+    // can print it instead of letting somebody find out by probing the file.
+    let film = film_one_asset(
+        "audio",
+        fps24(),
+        64,
+        64,
+        "src.mkv",
+        fps24(),
+        vec![
+            track("V1", TrackKind::Video, vec![clip("c1", "a", 0, 24, 0)]),
+            track("A1", TrackKind::Audio, vec![clip("a1", "a", 0, 24, 0)]),
+        ],
+    );
+    let plan = Plan::compile(&film).expect("an audio track is not an error");
+    assert_eq!(plan.layers.len(), 1, "only the video track becomes a layer");
+    assert!(
+        plan.notes
+            .iter()
+            .any(|n| n.contains("Phase 5") && n.contains("A1")),
+        "the audio track must be named in the notes: {:?}",
+        plan.notes
+    );
+}
+
+#[test]
+fn a_muted_track_contributes_nothing() {
+    let mut film = film_one_asset(
+        "muted",
+        fps24(),
+        64,
+        64,
+        "src.mkv",
+        fps24(),
+        vec![
+            track("V1", TrackKind::Video, vec![clip("c1", "a", 0, 24, 0)]),
+            track("V2", TrackKind::Video, vec![clip("c2", "a", 0, 96, 0)]),
+        ],
+    );
+    film.tracks[1].muted = true;
+    let plan = Plan::compile(&film).expect("a valid film");
+    assert_eq!(plan.layers.len(), 1);
+    assert_eq!(
+        plan.total_frames(),
+        Frame(24),
+        "the muted clip does not extend the film"
+    );
+}
+
+#[test]
+fn an_unknown_asset_is_named_in_the_error() {
+    let film = film_one_asset(
+        "missing",
+        fps24(),
+        64,
+        64,
+        "src.mkv",
+        fps24(),
+        vec![track(
+            "V1",
+            TrackKind::Video,
+            vec![clip("c1", "nope", 0, 24, 0)],
+        )],
+    );
+    let error = match Plan::compile(&film) {
+        Ok(_) => panic!("an unknown asset must not become a zero-length clip"),
+        Err(e) => e,
+    };
+    let text = error.to_string();
+    assert!(text.contains("c1") && text.contains("nope"), "{text}");
+}
+
+#[test]
+fn a_zero_or_negative_speed_is_refused() {
+    for speed in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let mut c = clip("c1", "a", 0, 24, 0);
+        c.speed = speed;
+        let film = film_one_asset(
+            "speed",
+            fps24(),
+            64,
+            64,
+            "src.mkv",
+            fps24(),
+            vec![track("V1", TrackKind::Video, vec![c])],
+        );
+        let error = match Plan::compile(&film) {
+            Ok(_) => panic!("speed {speed} must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(error, ExecError::SpeedNotPositive { .. }),
+            "speed {speed} gave {error:?}"
+        );
+    }
+}
+
+#[test]
+fn the_total_is_the_furthest_point_any_layer_reaches() {
+    let film = film_one_asset(
+        "total",
+        fps24(),
+        64,
+        64,
+        "src.mkv",
+        fps24(),
+        vec![
+            track(
+                "V1",
+                TrackKind::Video,
+                vec![clip("c1", "a", 0, 24, 0), clip("c2", "a", 24, 48, 100)],
+            ),
+            track("V2", TrackKind::Video, vec![clip("c3", "a", 0, 48, 10)]),
+        ],
+    );
+    let plan = Plan::compile(&film).expect("a valid film");
+    // V1 ends at 124; V2 ends at 58.
+    assert_eq!(plan.total_frames(), Frame(124));
+    assert_eq!(plan.delivery_range(), Frame(0)..Frame(124));
+}
+
+#[test]
+fn the_declared_source_colour_is_kept_in_the_plan_where_a_reader_can_see_it() {
+    let film = film_one_asset(
+        "colour",
+        fps24(),
+        64,
+        64,
+        "src.mkv",
+        fps24(),
+        vec![track(
+            "V1",
+            TrackKind::Video,
+            vec![clip("c1", "a", 0, 24, 0)],
+        )],
+    );
+    let plan = Plan::compile_with(
+        &film,
+        film_exec::plan::SourceColour {
+            matrix: film_exec::plan::ColourMatrix::Bt601,
+            range: film_exec::plan::ColourRange::Full,
+            siting: film_exec::plan::Siting::Jpeg,
+        },
+        film_exec::plan::Working::GammaSrgb,
+    )
+    .expect("a valid film");
+    let json = serde_json::to_string(&plan).expect("serialisable");
+    assert!(json.contains("\"siting\":\"jpeg\""), "{json}");
+    assert!(json.contains("\"working\":\"gamma_srgb\""), "{json}");
+    assert_eq!(plan.layers[0].colour.matrix_name(), "smpte170m");
+    assert_eq!(plan.layers[0].colour.range_name(), "pc");
+    assert_eq!(plan.layers[0].colour.siting().offset(), 0.0);
+}

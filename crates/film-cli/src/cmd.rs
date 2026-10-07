@@ -229,8 +229,8 @@ pub fn validate(path: &Path, out: &Out) -> Result<(), CliError> {
 }
 
 pub fn diff(a: &DiffArgs, out: &Out) -> Result<(), CliError> {
-    let fa = film_ir::Film::from_json(&std::fs::read_to_string(&a.a)?)?;
-    let fb = film_ir::Film::from_json(&std::fs::read_to_string(&a.b)?)?;
+    let fa = film_ir::Film::from_json(&project::read_document(&a.a)?)?;
+    let fb = film_ir::Film::from_json(&project::read_document(&a.b)?)?;
 
     let mut added: Vec<String> = Vec::new();
     let mut removed: Vec<String> = Vec::new();
@@ -519,7 +519,7 @@ pub fn patch(a: &PatchArgs, fallback: &Path, out: &Out) -> Result<(), CliError> 
     let dest = a.out.clone().unwrap_or_else(|| ir.clone());
     let mut film = load_strict(&ir)?;
 
-    let raw = std::fs::read_to_string(&a.patch)
+    let raw = project::read_document(&a.patch)
         .map_err(|e| CliError::usage(format!("cannot read patch `{}`: {e}", a.patch.display())))?;
     let p: PatchDoc = serde_json::from_str(&raw).map_err(|e| {
         CliError::usage(format!(
@@ -1039,7 +1039,7 @@ pub(crate) fn cmd_view(
 
 /// Load with a parse error that is actually useful to whoever wrote the file.
 fn load_strict(path: &Path) -> Result<film_ir::Film, CliError> {
-    let text = std::fs::read_to_string(path)
+    let text = project::read_document(path)
         .map_err(|e| CliError::usage(format!("cannot read `{}`: {e}", path.display())))?;
     film_ir::Film::from_json(&text).map_err(|e| {
         CliError::usage(format!(

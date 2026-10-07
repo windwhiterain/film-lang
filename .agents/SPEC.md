@@ -157,20 +157,30 @@ crates/
 ### 5.1 film-exec 内部
 
 ```
-colour/    色彩科学(唯一所在):transfer / matrix / range
-geom/      仿射与重采样:affine / kernel / sample
-plan.rs    IR -> RenderGraph
-graph.rs   节点图类型
-schedule.rs 帧 -> 活跃节点集(事件驱动,O(1))
-ledger.rs  精确整数时间算术
-blend.rs   混合模式 + opacity
-captions.rs 字幕合成
-audio/     mix / loudness(EBU R128) / stretch(rubato)
-decode.rs  解码子进程 + 背压
-encode.rs  编码子进程
-render.rs  主循环
-preview.rs 预览
+numeric.rs  纯数值内核(唯一所在):rational / even_pixel / timebase
+colour/     色彩科学(唯一所在):transfer / matrix / range / resample
+property.rs 单个可动画标量 + 游标(几何与分级共用同一个答案)
+plan.rs     IR -> 渲染计划(层、z序、时序、几何、分级、join、字幕、音频床)
+schedule.rs 帧 -> 活跃层集(事件驱动,O(1) 摊还)
+ledger.rs   精确整数时间算术
+geom.rs     仿射、pivot、footprint/preimage、逐行光栅
+grade.rs    六参数分级:brightness/contrast/saturation/gamma/exposure/temperature
+blend.rs    15 种可分离混合模式
+audio/      mix / loudness(EBU R128) / automation / stretch(WSOLA) / codec
+captions/   mod(编译为 cues)+ rasteriser(用 ffmpeg ass 滤镜光栅化)
+decode.rs   解码子进程 + 背压
+encode.rs   编码子进程
+sequence.rs 帧序列洞检测(在任何子进程启动前)
+parallel.rs 按行带分割,compositor 与 encoder 共用同一套分带
+render.rs   主循环
+preview.rs  预览四形态
 ```
+
+**注意本表与实现的偏差是刻意被记录的。** 原设计列了 `graph.rs` 与
+`captions.rs` 两个文件,并且写 `stretch(rubato)`。三者都不成立:
+没有独立的节点图类型(计划本身就是执行表示),字幕拆成了编译与光栅化两半,
+而 `rubato` 是**重采样**库不是**变速**库——SPEC 早年的措辞才是错的那个,
+自研 WSOLA 才是对的。见 `docs/decisions/0003-audio-in-the-f64-sample-domain.md`。
 
 ---
 
@@ -204,21 +214,41 @@ preview.rs 预览
 
 **散文化的不变量没有价值。** 散文说"必须帧精确",测试才算数。
 
+### 7.0 ADR 索引
+
+| # | 决策 | 驱动它的实测 |
+|---|---|---|
+| [0001](../docs/decisions/0001-self-written-compositor.md) | 画面由我们合成,FFmpeg 不求值几何 | `scale` 里 `n` 与 `t` 都冻结;image2 空洞静默截断,退出码 0 |
+| [0002](../docs/decisions/0002-pull-based-constant-memory.md) | 拉取式内核,内存与片长无关 | 旧路径 7813 MB;200 帧与 3200 帧都是 5.6 MB |
+| [0003](../docs/decisions/0003-audio-in-the-f64-sample-domain.md) | 音频在 f64 采样域混音 | `amix` 归一化造成 +37.9 dB 斜坡;11 ms 漂移 → 0 样本 |
+| [0004](../docs/decisions/0004-ffmpeg-as-codec.md) | FFmpeg 只做编解码与色彩转换 | 格式重协商静默丢 alpha;`auto` siting 不可依赖 |
+| [0005](../docs/decisions/0005-libass-rasterises-captions.md) | libass 光栅化,合成仍归我们 | libass 静态链入无法 FFI;三个选项各自静默丢字幕 |
+
+**每条实测都指向一份 ADR,而不是停在本文里。** 只活在提交信息里的探针结果,
+在跑它的人离开之后就不存在了。
+
 ### 7.1 必须从旧文档抢救的实测数据
 
-这些是用痛苦换来的,重写时必须带走:
+这些是用痛苦换来的,已全部转入 `docs/decisions/`;此处只留索引。
 
-| 数据 | 出处 |
+| 数据 | ADR |
 |---|---|
-| `peak ≈ 300MB + 5MB × chains` 拟合表;预算施加在虚构链数上,错了 3 倍 | `SPEC.md` §5.4 |
-| `scale` 表达式里 `n` 和 `t` 都冻结(20 帧全 105,`t*24` 全 100) | `SPEC.md` §4.5 |
-| 表达式嵌套 98 层 / 平铺节点 ~110 / 无 `smoothstep` | 同上 |
-| `sendcmd` 偏移无规律,退出码 0,文件合法 | 同上 |
-| `amix normalize=0` 修掉 +37.9 dB 的四组对照 | handoff §9.5 |
-| 158 个 JPEG 顶着 `.png` 名字进解码器 | handoff §8.1 |
-| 92,818 字符撞上 `CreateProcess` 32K | handoff §7.3 |
-| image2 遇编号空洞静默截断(19 文件 → 10 帧) | `SPEC.md` §4.6 |
-| push-in 必须 crop:1.0→1.5 条纹从 160 变 200 | `SPEC.md` §4.5 |
+| `peak ≈ 300MB + 5MB × chains`;预算施加在虚构链数上,错了 3 倍 | 0002 |
+| 200 帧 5.6 MB = 3200 帧 5.6 MB;旧渲染器真实影片 7813 MB | 0002 |
+| 去掉队列界后 297 MB(52×)而长短片差值不动 → 内存测试必须同时断言斜率与上限 | 0002 |
+| `scale` 表达式里 `n` / `t` 全冻结;嵌套 98 层、平铺 ~110 节点、无 `smoothstep` | 0001 |
+| `sendcmd` 偏移无规律,退出码 0,文件合法 | 0001 |
+| image2 遇编号空洞静默截断(19 文件 → 10 帧,退出码 0) | 0001 |
+| push-in 必须 crop:1.0→1.5 条纹从 160 变 200 | 0001 |
+| 92,818 字符撞上 `CreateProcess` 32K;时间线 sheet 因此走 `-filter_complex<file>` | 0001 |
+| `amix normalize=0` 修掉 +37.9 dB 的四组对照(258 s 片、19 床) | 0003 |
+| 158 个 JPEG 顶着 `.png` 名字进解码器 | 0004 |
+| libass 主色 alpha 不可观测(`&H00`/`&H7F`/`&HFF` 亮像素 1255/1255/1180) | 0005 |
+| ffmpeg `ass` 滤镜三个承重选项:`format=rgba` 在输入图内、`alpha=1`、路径冒号转义 | 0005 |
+
+**仍然只存在于代码注释里、没有 ADR 的已知缺陷**(合并前必须带走):
+`numeric::atempo_stages` 在 `speed <= 0` 不终止(其 doc 公开承认);
+`film_exec::plan::SourceColour::DEFAULT` 是声明式猜测(`MediaInfo` 无色彩属性)。
 
 ---
 

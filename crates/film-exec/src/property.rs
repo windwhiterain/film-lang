@@ -126,11 +126,15 @@ impl Property {
         }
     }
 
-    /// Forget the walk. Only needed when a caller wants the count to stay put;
-    /// [`Property::at`] rewinds on its own.
+    /// Forget the walk, and say so.
+    ///
+    /// Counted because a counter nobody reads is a claim nobody can check: over a
+    /// forward sweep it must stay at zero, and any other number is a frame loop
+    /// that asked a question out of order.
     pub fn rewind(&mut self) {
         self.interval = 0;
         self.last = None;
+        self.rewinds += 1;
     }
 
     /// How many times this property has rewound.

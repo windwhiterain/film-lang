@@ -181,10 +181,27 @@ fn a_dissolve_compiles_and_a_wipe_is_still_refused() {
     assert!(text.contains("E019"), "{text}");
 }
 
+/// A clip filter is **resolved**, not dropped — and a filter that is still
+/// unimplemented is still an error.
+///
+/// The invariant is the same one this test always carried: the IR asks for
+/// something, and the compositor must either do it or say it cannot. What changed
+/// is which side of the line the picture filters are on. They used to be refused
+/// here, and the refusal was the only thing standing between `Motion.x` and a
+/// silent no-op: a filter that is *accepted* and then never read looks exactly
+/// like a filter that works. So the test now follows the filter all the way into
+/// the plan, and keeps the refusal for the one filter family that is genuinely
+/// not implemented yet.
 #[test]
-fn a_clip_filter_is_an_error_rather_than_a_dropped_chain() {
+fn a_clip_filter_is_resolved_into_the_plan_rather_than_dropped() {
     let mut c = clip("c1", "a", 0, 24, 0);
     c.filters.push(film_ir::Filter::Rotate { degrees: 90.0 });
+    c.filters.push(film_ir::Filter::ColorAdjust {
+        brightness: Some(0.25),
+        contrast: None,
+        saturation: None,
+        gamma: None,
+    });
     let film = film_one_asset(
         "filter",
         fps24(),
@@ -194,11 +211,37 @@ fn a_clip_filter_is_an_error_rather_than_a_dropped_chain() {
         fps24(),
         vec![track("V1", TrackKind::Video, vec![c])],
     );
+    let plan = Plan::compile(&film).expect("a filter this phase implements");
+    let layer = &plan.layers[0];
+
+    let transform = layer.geometry.clone().at(Frame(0), (64, 64), film_exec::Scale::FULL);
+    assert_eq!(transform.rotate, 90.0, "the rotation reached the transform");
+    assert!(
+        layer.geometry.is_animated() == false,
+        "a static filter is a constant track, not a moving one"
+    );
+    let setting = layer.grade.clone().at(Frame(0));
+    assert!((setting.brightness - 0.25).abs() < 1e-6, "and the grade reached it");
+    assert_eq!(setting.contrast, 1.0, "an unset parameter is its neutral value");
+
+    // The refusal is still there for what is genuinely not implemented, and it
+    // names the filter rather than the category.
+    let mut audio = clip("c2", "a", 24, 48, 24);
+    audio.filters.push(film_ir::Filter::Volume { gain_db: -6.0 });
+    let film = film_one_asset(
+        "audio-filter",
+        fps24(),
+        64,
+        64,
+        "src.mkv",
+        fps24(),
+        vec![track("V1", TrackKind::Video, vec![audio])],
+    );
     let error = match Plan::compile(&film) {
         Ok(_) => panic!("a filter must not be silently ignored"),
         Err(e) => e,
     };
-    assert!(error.to_string().contains("Phase 4"), "{error}");
+    assert!(error.to_string().contains("audio"), "{error}");
 }
 
 #[test]

@@ -55,15 +55,18 @@
 //! | [`plan`] | IR -> resolved layers, z-order, geometry, source mapping, joins. Pure. |
 //! | [`ledger`] | exact integer time arithmetic, and `frame_origin` |
 //! | [`schedule`] | frame -> active layer set, by event cursor |
+//! | [`property`] | one animated scalar, and the cursor that walks it |
+//! | [`geom`] | the composition order, the pivot, the crop, the finish |
+//! | [`grade`] | brightness, contrast, saturation, gamma, exposure, temperature |
 //! | [`blend`] | compositing modes, opacity, and the weight a transition puts on a layer |
 //! | [`decode`] | ffmpeg as a codec: subprocess, bounded channel, chroma boundary |
 //! | [`encode`] | ffmpeg as a codec: subprocess, bitexact flags |
 //! | [`render`] | the pull loop |
 //!
-//! Geometry, motion and grading are a later phase; audio and captions later still.
-//! This phase renders static clips with cuts, dissolves and fades, and says so
-//! loudly rather than degrading anything quietly — see [`plan::Plan::notes`] and
-//! [`ExecError::Unimplemented`].
+//! Audio and captions are later phases. This phase renders clips with cuts,
+//! dissolves and fades, animated geometry and colour grading, and says loudly
+//! what it does not do rather than degrading it quietly — see
+//! [`plan::Plan::notes`] and [`ExecError::Unimplemented`].
 //!
 //! # A transition costs time (SPEC C8)
 //!
@@ -75,6 +78,23 @@
 //! overlap rule would be free to disagree at exactly the boundary the constraint
 //! is about. The overlap is then stored on both of the join's layers, so a frame's
 //! weight is an O(1) lookup and no seam exists for a split to double-count.
+//!
+//! # Geometry has one order and one pivot ([`geom`])
+//!
+//! `crop -> scale -> rotate -> pan`, on every frame of every clip, static or
+//! animated, with the position in the IR's filter list not entering into it. The
+//! old renderer had two orders — a static path that put the canvas fit first and
+//! never re-fitted, and an animated path that always re-fitted — so the same
+//! document produced two different pictures depending on which path it took. And
+//! because a uniform zoom does not change the aspect ratio, the re-fit was the
+//! identity on a push-in: it undid the zoom exactly and left resampling blur as
+//! the only evidence that anything had happened. [`geom`] keeps the scale factor
+//! the curve gave it and lets the crop do the cropping.
+//!
+//! A `Motion.x` / `Motion.y` pan is now the last line of a mapping rather than a
+//! property the chain builder registered and never read. The test that proves it
+//! is `a_pan_lands_the_picture_where_it_was_asked_to` in
+//! `crates/film-exec/tests/geometry.rs`.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -89,16 +109,22 @@ use crate::ledger::MAX_CLIP_FRAMES;
 pub mod blend;
 pub mod decode;
 pub mod encode;
+pub mod geom;
+pub mod grade;
 pub mod ledger;
 pub mod plan;
+pub mod property;
 pub mod render;
 pub mod schedule;
 
 pub use blend::{BlendMode, Join, JoinKind, Paint};
 pub use decode::{DecodeConfig, Decoder};
 pub use encode::{EncodeSpec, Encoder};
+pub use geom::{Placed, Transform, TransformTrack};
+pub use grade::{Grade, Setting};
 pub use ledger::{FrameLedger, LayerTiming, SourceTracker};
 pub use plan::{Layer, Plan, SourceColour, SpeedSpec, Working};
+pub use property::Property;
 pub use render::{Frames, Renderer};
 pub use schedule::{Active, Schedule, Span};
 
@@ -320,6 +346,14 @@ pub struct View {
 
 impl View {
     /// Full-size delivery.
+    ///
+    /// Takes a bare canvas and therefore has to *choose* a working space, and it
+    /// chooses linear. That is SPEC §3's default and it is right for a caller that
+    /// has no plan in hand — but it is a decision made here rather than read from
+    /// the film, so a plan that declared `gamma_srgb` would be rendered in linear
+    /// light with nothing said, and the plan would still report `gamma_srgb` to
+    /// anyone reading it. Use [`View::for_plan`] when there is a plan; this
+    /// constructor is for the case where there is not one.
     pub fn delivery(canvas: (u32, u32)) -> View {
         View {
             width: canvas.0,
@@ -329,7 +363,26 @@ impl View {
         }
     }
 
-    /// A scaled view of the same canvas.
+    /// A full-size view that takes its size **and its working space** from the
+    /// plan.
+    ///
+    /// The two fields are one decision (SPEC §3: the working space is *declared*,
+    /// never detected, or the same IR renders differently on two machines), so a
+    /// view built from a plan must not be free to restate it. This is the call to
+    /// use for a delivery render, and it is the reason `Plan::working` is worth
+    /// having at all.
+    pub fn for_plan(plan: &Plan) -> View {
+        View {
+            width: plan.canvas.0,
+            height: plan.canvas.1,
+            scale: Scale::FULL,
+            working: plan.working,
+        }
+    }
+
+    /// A scaled view of the same canvas. The working space is a separate argument
+    /// because a preview of a film is still the same film: `for_plan` plus a
+    /// scale is the pair a caller wants.
     pub fn scaled(canvas: (u32, u32), scale: Scale, working: Working) -> View {
         let (width, height) = scale.size(canvas);
         View {

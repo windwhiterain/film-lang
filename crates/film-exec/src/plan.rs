@@ -31,6 +31,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ExecError;
 use crate::blend::{BlendMode, Join, JoinKind};
+use crate::geom::TransformTrack;
+use crate::grade::Grade;
 use crate::ledger::{LayerTiming, SPEED_DEN};
 
 /// Where a clip's picture lands on the canvas, in canvas pixels.
@@ -318,6 +320,22 @@ pub struct Layer {
     pub opacity: f32,
     /// The layer's own blend mode, used whenever no join is in play.
     pub blend: BlendMode,
+    /// Every animated geometry property of this clip, on the clip-local clock.
+    ///
+    /// Resolved here rather than at the frame, so a plan is a complete statement
+    /// of what a render will do: an agent auditing `--plan-only` sees the curves,
+    /// the interpolation and the timebase without starting a render. It is a
+    /// **track** and not a transform, because a transform is a per-frame value
+    /// and a plan is a per-film one — and because the track's interval cursor is
+    /// the thing that makes a 2400-key shot cost no more per frame than a still.
+    ///
+    /// A clip with no geometry filter gets [`TransformTrack::identity`], which is
+    /// a value and not an `Option`: there is no branch downstream asking whether a
+    /// clip has geometry, only a transform that happens to be the identity.
+    pub geometry: TransformTrack,
+    /// Every graded parameter of this clip, on the clip-local clock. Same
+    /// argument, and the same superset relation: a constant is a one-key curve.
+    pub grade: Grade,
 }
 
 impl Layer {
@@ -458,18 +476,25 @@ impl Plan {
                     None => None,
                     Some(t) => JoinKind::resolve(t)?,
                 };
-                if let Some(filter) = clip.filters.first() {
-                    return Err(ExecError::Unimplemented {
-                        what: "a clip filter",
-                        phase: "affine, animation and grading are Phase 4",
-                        detail: format!(
-                            "clip `{}` carries {} filter(s), first is {:?}",
-                            clip.id,
-                            clip.filters.len(),
-                            filter
-                        ),
-                    });
+                // Filters are resolved into `geometry` and `grade` below, and only
+                // the ones this phase does not own are refused. The refusal names
+                // the filter rather than "a clip filter", because the geometry and
+                // grading filters used to be refused by exactly this block — a
+                // blanket refusal is what let `Motion.x` sit in a document for a
+                // release looking implemented.
+                for filter in &clip.filters {
+                    if let film_ir::Filter::Volume { .. } | film_ir::Filter::AudioFade { .. } =
+                        filter
+                    {
+                        return Err(ExecError::Unimplemented {
+                            what: "an audio filter on a clip",
+                            phase: "audio is a later phase",
+                            detail: format!("clip `{}` carries {filter:?}", clip.id),
+                        });
+                    }
                 }
+                let geometry = TransformTrack::from_clip(clip);
+                let grade = Grade::from_clip(clip);
 
                 let asset =
                     assets
@@ -541,6 +566,8 @@ impl Plan {
                     join_out: None,
                     opacity: 1.0,
                     blend: BlendMode::Normal,
+                    geometry,
+                    grade,
                 });
                 if let Some(kind) = join_kind {
                     // A zero-frame join is a cut, and E020 refuses one declared as
@@ -628,7 +655,7 @@ impl Plan {
     }
 }
 
-/// The validator's codes about how two clips meet.
+/// The validator codes the compositor refuses on.
 ///
 /// SPEC C8's rule — a `d`-frame transition means the clips overlap by exactly `d`
 /// frames — is stated once, in `film_ir`, and this crate asks for the answer
@@ -636,12 +663,39 @@ impl Plan {
 /// film-exec would be a second opinion about the same number, free to disagree at
 /// exactly the boundary the constraint is about.
 ///
-/// The filter is narrow on purpose: the compositor is not the validator, and it
-/// does not start refusing films for reasons that have nothing to do with how they
-/// meet. A film with, say, a missing rights note is still renderable, and the
-/// codes above are the ones where rendering would mean rendering a different film
-/// than the one that was written.
-const JOIN_CODES: [&str; 5] = ["E019", "E020", "E021", "E023", "E025"];
+/// **Two codes, and the choice of two is the point.** The compositor is not the
+/// validator, and a code earns a place here only if *rendering anyway would mean
+/// rendering a different film than the one that was written*:
+///
+/// * **E025** — the declared transition and the declared placement disagree, so
+///   the blend region would be the wrong size. This is C8 itself.
+/// * **E019** — a transition this compositor does not implement, which would
+///   otherwise be drawn as a cut. Also enforced by [`JoinKind::resolve`]; the
+///   duplication is deliberate, because a plan round-trips through JSON and a
+///   value that can be spelled in a plan is a value that can reach the
+///   compositor.
+///
+/// The other three are left where they are, and it is worth saying why, because
+/// "the validator catches it" is only a good answer if the compositor really does
+/// agree with the validator on all of them:
+///
+/// * **E020**, a zero-length transition. The compositor reads a zero-frame join
+///   as no join at all — a hard cut — which is the same answer the validator's
+///   own rule gives it. Agreement, not a second opinion.
+/// * **E023**, an overlap with no transition. Two layers painting opaquely over
+///   each other has one well-defined answer: the later clip covers the earlier,
+///   which is exactly what the same placements produce with a hard cut, and the
+///   film's length is unchanged. The render is deterministic and matches the
+///   placement that was written; whether the *author* meant a transition is a
+///   question about the document, which is the validator's.
+/// * **E021**, a transition longer than the shorter adjacent clip. The blend
+///   simply runs out of incoming clip before it runs out of frames, and the
+///   remaining frames show the outgoing one. Odd rather than wrong, and again a
+///   statement about the document.
+///
+/// A film that trips one of those three is refused by `film-lang validate` before
+/// it reaches a render, which is where the operator is told.
+const JOIN_CODES: [&str; 2] = ["E019", "E025"];
 
 fn refuse_disagreeing_joins(film: &Film) -> Result<(), ExecError> {
     let report = film_ir::validate(film);

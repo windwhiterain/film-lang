@@ -103,10 +103,18 @@ impl GateConfig {
     ];
 
     /// Read a config from JSON text. `path` is only used in errors.
+    ///
+    /// A leading UTF-8 BOM is stripped rather than rejected. `serde_json`
+    /// reports it as "expected value at line 1 column 1", which says nothing
+    /// about the cause, and a BOM is what `Set-Content -Encoding UTF8` and
+    /// several editors write by default — so refusing it would fail a
+    /// perfectly good document with a message pointing nowhere.
     pub fn from_json(path: &str, text: &str) -> Result<Self, ConfigError> {
-        serde_json::from_str(text).map_err(|source| ConfigError::Parse {
-            path: path.to_string(),
-            source,
+        serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text)).map_err(|source| {
+            ConfigError::Parse {
+                path: path.to_string(),
+                source,
+            }
         })
     }
 

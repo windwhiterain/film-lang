@@ -95,6 +95,12 @@ pub struct GateOptions {
     /// `Frame(0)` means the file is the whole programme, and is what a delivery
     /// render of `final.mp4` is. Anything else is the window's first timeline
     /// frame.
+    ///
+    /// `film-lang look draft` already reports the number it used as
+    /// `frame_origin`, and used to tell the agent in prose to add it to every
+    /// timecode by hand. The arithmetic belongs here: a gate that needs the
+    /// reader to re-add a number before it means anything is a gate reporting
+    /// in the reader's units rather than the programme's.
     pub frame_origin: Frame,
     /// A cut whose worst sample-to-sample jump exceeds this fraction of the
     /// local peak is reported as a warning.

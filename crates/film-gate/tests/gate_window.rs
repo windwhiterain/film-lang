@@ -386,3 +386,47 @@ fn a_whole_film_render_with_default_options_reports_what_it_reported_before() {
     assert_eq!(report.limits.loudness_tolerance_lu, 1.0);
     assert_eq!(report.limits.run, film_gate::all_gates());
 }
+
+#[test]
+fn a_whole_film_findings_frame_is_the_expression_it_was_before_the_origin_existed() {
+    // The list above pins *which* findings a whole-film render produces. This
+    // pins the arithmetic itself, so "byte-identical" is mechanical rather than
+    // asserted: the old code reported
+    //
+    //     Frame(fps.seconds_to_frames(span.start))
+    //
+    // with no rebasing, and at `Frame(0)` that is exactly what the new code
+    // computes. Same expression, same input, same output — so the whole-film
+    // path cannot have drifted even if the fixture's list is later regenerated.
+    let Some(_ffmpeg) = require_ffmpeg() else {
+        return;
+    };
+    let dir = scratch("gate_window_identity");
+    let film = window_film(&dir);
+    let full = render_window(&film, &dir, "full.mkv", Frame(0)..Frame(72));
+    let fps = film.meta.fps;
+
+    let spans = film_media::detect_black(&full, 0.10).expect("blackdetect runs");
+    assert!(
+        !spans.is_empty(),
+        "the fixture must actually contain a black run"
+    );
+    let findings = black_gate(&film, &full, &opts(Frame(0))).expect("blackdetect runs");
+    assert_eq!(findings.len(), spans.len(), "one finding per detected span");
+    for (finding, span) in findings.iter().zip(&spans) {
+        assert_eq!(
+            finding.at,
+            Some(Frame(fps.seconds_to_frames(span.start))),
+            "at the default origin the reported frame is the pre-existing \
+             expression, read straight off the detector's own output"
+        );
+        assert!(
+            finding
+                .message
+                .contains(&format!("{:.2}s into the programme", span.start)),
+            "and so is the message, which quoted `span.start` before and quotes \
+             the rebased value now — identical at origin 0: {}",
+            finding.message
+        );
+    }
+}

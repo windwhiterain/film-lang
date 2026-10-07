@@ -97,6 +97,20 @@ fn run_replaces_the_gate_list_rather_than_extending_it() {
 }
 
 #[test]
+fn a_leading_utf8_bom_is_stripped_rather_than_rejected() {
+    // `Set-Content -Encoding UTF8` and several editors write a BOM, and
+    // `serde_json` reports that as "expected value at line 1 column 1" — an
+    // error that points nowhere near the cause.
+    let dir = scratch("a_leading_utf8_bom_is_stripped_rather_than_rejected");
+    let path = dir.join("gate.json");
+    std::fs::write(&path, "\u{feff}{\"loudness_tolerance_lu\": 2.5}")
+        .expect("the config is written");
+    let mut opts = GateOptions::default();
+    GateConfig::apply_file(&path, &mut opts).expect("a BOM is not a syntax error");
+    assert_eq!(opts.loudness_tolerance_lu, 2.5);
+}
+
+#[test]
 fn a_gate_name_that_does_not_exist_is_an_error() {
     let err = merge(r#"{ "run": ["loudness", "sparkle"] }"#).expect_err("sparkle is not a gate");
     let text = err.to_string();

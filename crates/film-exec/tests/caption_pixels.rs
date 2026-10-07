@@ -78,6 +78,10 @@ fn caption_clip(id: &str, c: &Cue) -> film_ir::Clip {
         at: Frame(c.at),
         speed: 1.0,
         speed_curve: None,
+        opacity: 1.0,
+        blend: film_ir::BlendMode::Normal,
+        grade: None,
+        pivot: None,
         transition_in: None,
         filters: Vec::new(),
         caption: Some(CaptionBody {

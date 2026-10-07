@@ -397,9 +397,8 @@ fn at_a_rate_that_does_not_divide_evenly_the_picture_is_up_to_one_frame_longer()
         )
         .expect("the bed fits the timeline it was measured against");
         assert_eq!(mixed.frames() as i64, timeline_samples);
-        assert_eq!(
+        assert!(
             mixed.peak() > 0.0,
-            true,
             "the first sample of the bed is still there"
         );
     }

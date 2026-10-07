@@ -21,10 +21,13 @@ const CANVAS: (u32, u32) = (160, 90);
 const SOURCE_FRAMES: u32 = 48;
 
 /// Every field this branch adds to the document, as the JSON key it appears
-/// under. A document that names none of them must be byte-identical to one
-/// written before the branch existed, and the cheapest way to say that is to
-/// check the serialised document rather than trust the fixture.
-const NEW_KEYS: [&str; 5] = ["order", "opacity", "blend", "grade", "pivot"];
+/// under, that a document may leave out.
+///
+/// `order` is deliberately not here: it is always written, because it is the
+/// z-order key and a track that does not state its place in the stack is the
+/// document SPEC §4 says no longer counts. `authoring_surface.rs` pins that
+/// asymmetry; here it would only obscure what this test is about.
+const NEW_KEYS: [&str; 4] = ["opacity", "blend", "grade", "pivot"];
 
 /// The half of the source the `first` clips show, and the half the `second`
 /// clips show.
@@ -123,7 +126,11 @@ const REVERSED: u64 = 14_453_283_545_999_825_793;
 
 #[test]
 fn the_digests_are_measured_not_guessed() {
-    for (name, digest) in [("PLAIN", PLAIN), ("STACKED", STACKED), ("REVERSED", REVERSED)] {
+    for (name, digest) in [
+        ("PLAIN", PLAIN),
+        ("STACKED", STACKED),
+        ("REVERSED", REVERSED),
+    ] {
         assert_ne!(digest, 0, "{name} is a placeholder, so it measures nothing");
     }
     assert_ne!(

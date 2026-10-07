@@ -120,7 +120,6 @@ fn stage_table(dir: &Path, trials: u64) {
     let layer = &plan.layers[0];
     let pixels = (w as u64) * (h as u64);
 
-    let trials = trials;
     let decode = best_of(trials, || time(|| decode_once(&root, layer, frames, w, h)));
 
     // One decoded frame, held. This is what the pull loop already keeps.
@@ -363,6 +362,7 @@ fn verify(dir: PathBuf) {
     film.tracks.push(Track {
         id: "V1".to_string(),
         kind: TrackKind::Video,
+        order: 0,
         muted: false,
         clips: vec![first, second],
     });
@@ -417,6 +417,10 @@ fn clip_on(src_in: i64, src_out: i64, at: i64) -> Clip {
         at: Frame(at),
         speed: 1.0,
         speed_curve: None,
+        opacity: 1.0,
+        blend: film_ir::BlendMode::Normal,
+        grade: None,
+        pivot: None,
         transition_in: None,
         filters: Vec::new(),
         caption: None,
@@ -1367,6 +1371,9 @@ fn film_for(name: &str, w: u32, h: u32, frames: i64, layers: usize) -> Film {
         .map(|i| Track {
             id: format!("V{i}"),
             kind: TrackKind::Video,
+            // Each layer a distinct order: two video tracks sharing one is E034,
+            // and a benchmark that refused to compile would not measure anything.
+            order: i,
             muted: false,
             clips: vec![Clip {
                 id: format!("c{i}"),
@@ -1376,6 +1383,10 @@ fn film_for(name: &str, w: u32, h: u32, frames: i64, layers: usize) -> Film {
                 at: Frame(0),
                 speed: 1.0,
                 speed_curve: None,
+                opacity: 1.0,
+                blend: film_ir::BlendMode::Normal,
+                grade: None,
+                pivot: None,
                 transition_in: None,
                 filters: Vec::new(),
                 caption: None,

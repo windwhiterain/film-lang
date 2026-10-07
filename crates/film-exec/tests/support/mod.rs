@@ -40,6 +40,10 @@ pub fn clip(id: &str, asset: &str, src_in: i64, src_out: i64, at: i64) -> Clip {
         at: film_ir::Frame(at),
         speed: 1.0,
         speed_curve: None,
+        opacity: 1.0,
+        blend: film_ir::BlendMode::Normal,
+        grade: None,
+        pivot: None,
         transition_in: None,
         filters: Vec::new(),
         caption: None,
@@ -48,10 +52,22 @@ pub fn clip(id: &str, asset: &str, src_in: i64, src_out: i64, at: i64) -> Clip {
     }
 }
 
+/// A track at the default compositing order.
+///
+/// A single track at order 0 is what almost every fixture wants, and a fixture
+/// that wants a specific order says so. Two video tracks both left at 0 is E034
+/// and a refused plan, which is the point: a test that stacks tracks has to say
+/// which one is on top.
 pub fn track(id: &str, kind: TrackKind, clips: Vec<Clip>) -> Track {
+    track_ordered(id, kind, 0, clips)
+}
+
+/// A track at a declared compositing order.
+pub fn track_ordered(id: &str, kind: TrackKind, order: usize, clips: Vec<Clip>) -> Track {
     Track {
         id: id.to_string(),
         kind,
+        order,
         muted: false,
         clips,
     }

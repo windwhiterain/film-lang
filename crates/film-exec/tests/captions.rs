@@ -457,7 +457,7 @@ fn a_caption_straddling_a_frame_boundary_lands_on_the_frames_it_should() {
     // is what makes two back-to-back captions hand over without a one-frame
     // double exposure or a one-frame gap.
     let c = cue(60, 24, "x", None);
-    assert!(c.alive_at(Frame(59)) == false, "one frame early");
+    assert!(!c.alive_at(Frame(59)), "one frame early");
     assert!(c.alive_at(Frame(60)), "its first frame");
     assert!(c.alive_at(Frame(83)), "its last frame");
     assert!(!c.alive_at(Frame(84)), "one frame late");
@@ -526,6 +526,10 @@ fn a_cue_reaches_the_plan_from_a_caption_track_and_from_nowhere_else() {
         at: Frame(at),
         speed: 1.0,
         speed_curve: None,
+        opacity: 1.0,
+        blend: film_ir::BlendMode::Normal,
+        grade: None,
+        pivot: None,
         transition_in: None,
         filters: Vec::new(),
         caption: Some(CaptionBody {
@@ -589,6 +593,10 @@ fn a_blank_caption_is_dropped_rather_than_written_as_an_empty_line() {
         at: Frame(0),
         speed: 1.0,
         speed_curve: None,
+        opacity: 1.0,
+        blend: film_ir::BlendMode::Normal,
+        grade: None,
+        pivot: None,
         transition_in: None,
         filters: Vec::new(),
         caption: Some(CaptionBody {
@@ -648,7 +656,7 @@ fn a_window_rebases_its_cues_so_a_caption_is_not_drawn_a_frames_early() {
             cue(84, 24, "straddles the end", None),
         ],
     };
-    let window = window_cues(&[track.clone()], Frame(60)..Frame(96));
+    let window = window_cues(std::slice::from_ref(&track), Frame(60)..Frame(96));
 
     assert_eq!(window.len(), 1, "one track: {window:?}");
     let texts: Vec<&str> = window[0].cues.iter().map(|c| c.text.as_str()).collect();

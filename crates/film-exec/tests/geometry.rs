@@ -16,7 +16,7 @@ use film_exec::Scale;
 use film_exec::geom::{
     Pivot, Placed, Point, ScaleFactor, Transform, canvas_rect, centred_offset, intersect,
 };
-use film_render::numeric::Finish;
+use film_exec::numeric::Finish;
 
 // ===========================================================================
 // Fixtures
@@ -49,7 +49,7 @@ fn red(picture: &[f32], width: u32, x: u32, y: u32) -> f32 {
 
 /// Bar pattern: two 40-pixel bars, at x = 80 and x = 240, on a 400-wide picture.
 ///
-/// The spacing of 160 is the number `film_render::numeric::Finish` carries a
+/// The spacing of 160 is the number `film_exec::numeric::Finish` carries a
 /// measurement for, and it is the number the crop-versus-refit question is about:
 /// at 1.25x the spacing must become **200**, and under a refit it stays 160. The
 /// bars are 40 wide rather than one pixel so that a magnified edge is a clean

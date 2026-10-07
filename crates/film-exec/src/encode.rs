@@ -4,7 +4,7 @@
 //!
 //! A codec, not a compositor. The pixel format on the wire in is full chroma —
 //! `yuv444p16le`, the same one [`crate::decode`] produces — and the arithmetic
-//! that got there was done by film-lang, in `film_render::colour`. What is left
+//! that got there was done by film-lang, in `crate::colour`. What is left
 //! for ffmpeg is the thing it is good at: a chroma-plane reduction and a
 //! container.
 //!
@@ -31,8 +31,8 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 
 use film_ir::Fps;
-use film_render::colour::{Range as CodeRange, Rgb, YuvMatrix};
 
+use crate::colour::{Range as CodeRange, Rgb, YuvMatrix};
 use crate::plan::{ColourMatrix, ColourRange};
 use crate::{Canvas, ExecError, tool_path};
 
@@ -167,7 +167,7 @@ impl Encoder {
 /// Three steps in this order, and the order is the whole point: the working space
 /// is **encoded back** to the signal domain (BT.709's Y'CbCr is defined on
 /// gamma-encoded R'G'B', not on linear light), then the matrix, then the range.
-/// All three come from the functions `film_render::colour` already pins.
+/// All three come from the functions `crate::colour` already pins.
 pub fn to_yuv444p16(canvas: &Canvas, spec: &EncodeSpec) -> Vec<u8> {
     let matrix = spec.output_matrix();
     let range = spec.output_range();

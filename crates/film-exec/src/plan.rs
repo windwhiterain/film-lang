@@ -25,15 +25,15 @@
 use std::collections::HashMap;
 
 use film_ir::{Curve, Film, Fps, Frame, MediaKind, TrackKind};
-use film_render::colour::{ChromaSiting, Range as CodeRange, WorkingSpace, YuvMatrix};
-use film_render::numeric;
 use serde::{Deserialize, Serialize};
 
 use crate::ExecError;
 use crate::blend::{BlendMode, Join, JoinKind};
+use crate::colour::{ChromaSiting, Range as CodeRange, WorkingSpace, YuvMatrix};
 use crate::geom::TransformTrack;
 use crate::grade::Grade;
 use crate::ledger::{LayerTiming, SPEED_DEN};
+use crate::numeric;
 
 /// Where a clip's picture lands on the canvas, in canvas pixels.
 ///
@@ -63,7 +63,7 @@ pub struct Rect {
 /// the phase that adds them. Until then this is a *declared* belief with a
 /// documented default, not a probe result, and the honest consequence is stated
 /// on [`SourceColour::default`]. The enum names here carry no coefficients:
-/// the matrices themselves stay in `film_render::colour`, so there is exactly
+/// the matrices themselves stay in `crate::colour`, so there is exactly
 /// one table of them in the project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceColour {
@@ -174,7 +174,7 @@ impl Default for SourceColour {
 
 /// The domain the compositor's arithmetic happens in.
 ///
-/// The same two choices as `film_render::colour::WorkingSpace`, named here so the
+/// The same two choices as `crate::colour::WorkingSpace`, named here so the
 /// plan round-trips through JSON with the spelling SPEC §3 uses in the IR
 /// (`linear` / `gamma_srgb`). The colour module keeps the arithmetic and this type
 /// keeps the vocabulary; [`Working::as_colour`] is the one conversion between

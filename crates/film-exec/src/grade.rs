@@ -66,14 +66,14 @@
 //! *exactly* nothing.
 //!
 //! The XYZ to RGB table here is a **CIE XYZ** matrix, not a YUV matrix. The YUV
-//! matrices are in `film_render::colour` and stay there; this is a different pair
+//! matrices are in `crate::colour` and stay there; this is a different pair
 //! of primaries in a different space, and duplicating the YUV table to reach it
 //! would have been a second table of a matrix that already has one.
 
 use film_ir::Frame;
-use film_render::colour::{Rgb, YuvMatrix};
 use serde::{Deserialize, Serialize};
 
+use crate::colour::{Rgb, YuvMatrix};
 use crate::property::Property;
 
 /// The colour temperature whose gains are the identity.
@@ -343,7 +343,7 @@ impl Setting {
 
 /// BT.709 luma, from the published matrix rather than a second table.
 ///
-/// The coefficients live in `film_render::colour`'s BT.709 YUV matrix, and this
+/// The coefficients live in `crate::colour`'s BT.709 YUV matrix, and this
 /// goes through that function to reach them. A grader that spelled `0.2126,
 /// 0.7152, 0.0722` out again would be a second table of the same numbers, free to
 /// drift from the first.
@@ -360,7 +360,7 @@ pub fn luma_of(r: &f32, g: &f32, b: &f32) -> f32 {
 /// CIE XYZ to linear RGB, BT.709 / sRGB primaries, D65 white.
 ///
 /// The published six-decimal table. Those six decimals are the point: the same
-/// six-decimal argument `film_render::colour` makes for the YUV matrices applies
+/// six-decimal argument `crate::colour` makes for the YUV matrices applies
 /// here, and it is the reason the reference is not *exactly* the identity — see
 /// [`kelvin_gains`].
 const XYZ_TO_RGB: [[f32; 3]; 3] = [

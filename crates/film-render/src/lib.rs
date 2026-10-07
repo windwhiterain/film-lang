@@ -7,10 +7,18 @@
 
 pub mod animate;
 pub mod captions;
-pub mod colour;
 pub mod graph;
-pub mod numeric;
 pub mod sequence_input;
+
+/// Re-exported, not defined here.
+///
+/// `numeric` and `colour` were Phase 0 and Phase 1 work that landed in this crate
+/// only because film-exec did not exist yet. SPEC §5.1 puts both inside
+/// film-exec, so they have moved there and this crate depends on film-exec to
+/// read them. `graph.rs` still asks for `crate::numeric`, and it will keep asking
+/// until this crate is deleted; the re-export is what lets it keep asking while
+/// there is exactly one copy of the code.
+pub use film_exec::{colour, numeric};
 
 use film_ir::validate::Report;
 use std::path::PathBuf;

@@ -63,6 +63,8 @@
 //! | [`encode`] | ffmpeg as a codec: subprocess, bitexact flags |
 //! | [`render`] | the pull loop |
 //! | [`audio`] | the whole sound path in the f64 sample domain, before encoding |
+//! | [`colour`] | what a colour is: working space, matrix, range, siting, resampling |
+//! | [`numeric`] | which number each frame gets: canvas, rounding, timebase, tempo staging |
 //!
 //! # Audio happens before encoding (SPEC C16)
 //!
@@ -112,19 +114,20 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use film_ir::Frame;
-use film_render::colour::Rgb;
-use film_render::numeric;
 use serde::{Deserialize, Serialize};
 
+use crate::colour::Rgb;
 use crate::ledger::MAX_CLIP_FRAMES;
 
 pub mod audio;
 pub mod blend;
+pub mod colour;
 pub mod decode;
 pub mod encode;
 pub mod geom;
 pub mod grade;
 pub mod ledger;
+pub mod numeric;
 pub mod plan;
 pub mod property;
 pub mod render;
@@ -545,14 +548,12 @@ impl Canvas {
     /// The pixel as a consumer outside the compositor sees it: 8-bit, encoded.
     ///
     /// This is the only place the write boundary is applied for a byte
-    /// comparison, and both steps are the pinned ones from `film_render::colour`:
+    /// comparison, and both steps are the pinned ones from `crate::colour`:
     /// `WorkingSpace::encode` then `quantize_code`.
     pub fn rgb8(&self) -> Vec<u8> {
         self.rgb
             .iter()
-            .map(|v| {
-                film_render::colour::quantize_code(self.working.as_colour().encode(*v) * 255.0)
-            })
+            .map(|v| crate::colour::quantize_code(self.working.as_colour().encode(*v) * 255.0))
             .collect()
     }
 

@@ -13,6 +13,7 @@ name = "film_render"
 path = "src/lib.rs"
 
 [dependencies]
+film-exec = { workspace = true }
 film-ir = { workspace = true }
 film-media = { workspace = true }
 serde = { workspace = true }

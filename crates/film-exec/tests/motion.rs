@@ -500,7 +500,7 @@ fn exposure_means_something_else_in_gamma_space() {
         let linear_ratio = values[0] / value;
         assert_eq!(linear_ratio, 2.0, "linear light doubles exactly");
 
-        let decode = film_render::colour::srgb_to_linear;
+        let decode = film_exec::colour::srgb_to_linear;
         let ratio = decode(values[0]) / decode(value);
         let stops = ratio.log2();
         let want = match value {

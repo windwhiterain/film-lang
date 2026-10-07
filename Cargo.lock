@@ -160,7 +160,6 @@ version = "0.1.0"
 dependencies = [
  "film-ir",
  "film-media",
- "film-render",
  "serde",
  "serde_json",
  "thiserror",
@@ -204,6 +203,7 @@ name = "film-render"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "film-exec",
  "film-ir",
  "film-media",
  "serde",

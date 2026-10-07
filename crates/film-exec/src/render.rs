@@ -1,0 +1,301 @@
+//! The pull loop: the only code path from IR to pixels.
+//!
+//! One iterator, one composite per step, no lookahead. [`Renderer::frames`] opens
+//! a decoder when a layer becomes alive, closes it when the layer dies, and holds
+//! nothing else — which is what makes peak memory a function of how many layers
+//! are on screen *right now* and of nothing else. A 2400-keyframe animated shot
+//! occupies the same memory as a still, because a keyframe is a number in a plan
+//! and not a buffer.
+//!
+//! # Delivery, preview and triptych are the same call
+//!
+//! | output | call |
+//! |---|---|
+//! | delivery | `frames(0..total)` on a full-size [`View`] |
+//! | contact sheet | `frames(a..b)` on a quarter-size view |
+//! | cut triptych | `frames(a-1..b+1)` on a half-size view |
+//!
+//! There is no "preview mode" variable anywhere in this crate, and that is the
+//! mechanism rather than a promise: a preview cannot diverge from delivery
+//! because there is no second implementation to diverge into.
+//!
+//! # Where a frame's identity lives
+//!
+//! Every produced [`Canvas`] carries the timeline frame it is. Nothing here
+//! assumes a range starts at zero; see [`crate::ledger::FrameLedger`].
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use film_ir::Frame;
+
+use crate::decode::{DecodeConfig, Decoder};
+use crate::encode::{EncodeSpec, Encoder};
+use crate::ledger::{FrameLedger, SourceTracker};
+use crate::plan::Plan;
+use crate::schedule::Active;
+use crate::{Canvas, ExecError, View};
+
+/// A compiled film, plus everything the pull loop needs to run it.
+///
+/// Owns no decoded frames and no plans for future frames: [`Renderer::frames`]
+/// resolves one frame at a time from the plan, and the only state that survives a
+/// step is a decoder for each *currently live* layer and the cursor into the
+/// schedule.
+#[derive(Debug)]
+pub struct Renderer {
+    plan: Plan,
+    root: PathBuf,
+    view: View,
+    decode: DecodeConfig,
+    schedule: crate::schedule::Schedule,
+    /// How many subprocesses this renderer has opened over its lifetime. One per
+    /// layer activation, so a preview that starts mid-film opens only the decoders
+    /// the frames it asks for need.
+    decoders_opened: u64,
+}
+
+impl Renderer {
+    /// Prepare a render. Opens nothing: the first subprocess starts when the first
+    /// frame needs a source.
+    pub fn new(plan: Plan, root: &Path, view: View, decode: DecodeConfig) -> Renderer {
+        let schedule = crate::schedule::Schedule::new(&plan);
+        Renderer {
+            plan,
+            root: root.to_path_buf(),
+            view,
+            decode,
+            schedule,
+            decoders_opened: 0,
+        }
+    }
+
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    pub fn view(&self) -> &View {
+        &self.view
+    }
+
+    pub fn schedule(&self) -> &crate::schedule::Schedule {
+        &self.schedule
+    }
+
+    /// The same plan at a different size. A contact sheet is this, not a
+    /// different renderer.
+    pub fn at_view(&self, view: View) -> Renderer {
+        Renderer {
+            plan: self.plan.clone(),
+            root: self.root.clone(),
+            view,
+            decode: self.decode.clone(),
+            schedule: self.schedule.clone(),
+            decoders_opened: 0,
+        }
+    }
+
+    /// **The entry point (SPEC C13).**
+    ///
+    /// Pull one frame at a time over `range`. The iterator owns the decoders for
+    /// the layers alive in the window, so dropping it mid-range kills the
+    /// subprocesses rather than leaving them decoding a film nobody is watching.
+    pub fn frames(&mut self, range: Range<Frame>) -> Result<Frames<'_>, ExecError> {
+        let ledger = FrameLedger::new(&self.plan, range)?;
+        Ok(Frames {
+            renderer: self,
+            ledger,
+            active: Active::new(),
+            decoders: HashMap::new(),
+            trackers: HashMap::new(),
+            scratch: Vec::new(),
+            index: 0,
+            done: false,
+        })
+    }
+
+    /// The window a call to [`Renderer::frames`] would produce, without producing
+    /// any of it. This is where a caller reads `frame_origin`.
+    pub fn window(&self, range: Range<Frame>) -> Result<crate::ledger::WindowReport, ExecError> {
+        Ok(FrameLedger::new(&self.plan, range)?.describe())
+    }
+}
+
+/// The pull iterator. Yields one [`Canvas`] per frame in the window.
+#[derive(Debug)]
+pub struct Frames<'a> {
+    renderer: &'a mut Renderer,
+    ledger: FrameLedger,
+    /// The schedule cursor, advanced once per frame and never rewound.
+    active: Active,
+    /// Layer index -> a live subprocess. Bounded by the live layer count.
+    decoders: HashMap<usize, Decoder>,
+    /// Layer index -> where its source pointer is. Bounded by the live layer count.
+    trackers: HashMap<usize, SourceTracker>,
+    /// One layer's working-space RGB, reused every frame.
+    scratch: Vec<f32>,
+    index: u64,
+    done: bool,
+}
+
+impl Iterator for Frames<'_> {
+    type Item = Result<Canvas, ExecError>;
+
+    fn next(&mut self) -> Option<Result<Canvas, ExecError>> {
+        if self.done || self.index >= self.ledger.count() {
+            self.done = true;
+            return None;
+        }
+        let timeline = self.ledger.timeline_at(self.index);
+        match self.compose(timeline) {
+            Ok(canvas) => {
+                self.index += 1;
+                Some(Ok(canvas))
+            }
+            Err(e) => {
+                // Stop at the first failure rather than yielding a black frame
+                // after it: a caller that ignores errors should end up with a short
+                // iterator, never with plausible-looking pictures after a real error.
+                self.done = true;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+impl Frames<'_> {
+    /// How many frames this window will produce.
+    pub fn count(&self) -> u64 {
+        self.ledger.count()
+    }
+
+    /// The window's `frame_origin`.
+    pub fn origin(&self) -> Frame {
+        self.ledger.origin()
+    }
+
+    fn compose(&mut self, timeline: Frame) -> Result<Canvas, ExecError> {
+        // Copy what the composite needs out of the renderer, so the borrow of
+        // `renderer` ends here and `decoders` / `trackers` stay free to mutate.
+        let (width, height, working) = (
+            self.renderer.view.width,
+            self.renderer.view.height,
+            self.renderer.view.working,
+        );
+        let mut canvas = Canvas::sized(width, height, working, timeline);
+
+        let alive = self.active.advance_to(&self.renderer.schedule, timeline);
+        let alive = alive.to_vec();
+        self.retire(&alive);
+
+        for layer_index in alive {
+            let timing = self
+                .ledger
+                .timing(layer_index)
+                .ok_or(ExecError::NoVideoTrack)?;
+            let local = Frame(timeline.0 - timing.at().0);
+            let tracker = self.trackers.entry(layer_index).or_default();
+            let source = tracker.advance(timing, local)?;
+
+            let layer = &self.renderer.plan.layers[layer_index];
+            let decoder = match self.decoders.entry(layer_index) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let decoder = Decoder::open(
+                        layer,
+                        &self.renderer.root,
+                        source,
+                        width,
+                        height,
+                        &self.renderer.decode,
+                        &layer.clip_id,
+                    )?;
+                    self.renderer.decoders_opened += 1;
+                    e.insert(decoder)
+                }
+            };
+            let frame = decoder.frame_at(source)?;
+
+            self.scratch.clear();
+            self.scratch.resize(canvas.pixels() * 3, 0.0);
+            crate::decode::to_working(frame, layer.colour, working, &mut self.scratch);
+            crate::decode::paint(&mut canvas, &self.scratch);
+        }
+        Ok(canvas)
+    }
+
+    /// Close the decoders of layers that have left the screen.
+    ///
+    /// The memory bound, in one place: a layer that dies releases its subprocess,
+    /// its bounded queue and its held frame before the next frame is composed. This
+    /// is why peak memory does not move with film length.
+    fn retire(&mut self, alive: &[usize]) {
+        let dead: Vec<usize> = self
+            .decoders
+            .keys()
+            .copied()
+            .filter(|layer| !alive.contains(layer))
+            .collect();
+        for layer in dead {
+            if let Some(decoder) = self.decoders.remove(&layer) {
+                // Best effort. A decoder that has already ended is not a render
+                // failure — the frames it contributed were already composited — and
+                // a decode that failed hard will have surfaced through `next`.
+                let _ = decoder.finish();
+            }
+            self.trackers.remove(&layer);
+        }
+    }
+}
+
+/// What a completed file render reports.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RenderReport {
+    /// The window that was rendered, origin included.
+    pub window: crate::ledger::WindowReport,
+    pub view: crate::ViewReport,
+    /// Frames written to the file.
+    pub frames: u64,
+    /// Layers whose decoders were opened over the whole render.
+    pub decoders_opened: u64,
+    pub bytes: u64,
+}
+
+/// Render a window to a file.
+///
+/// **Not a second render path.** It is [`Renderer::frames`] with an encoder
+/// attached at the end of the loop, so the pixels of a delivery and of a preview
+/// come from the same composite by construction. The only thing a file adds is a
+/// sink.
+pub fn render_to_file(
+    plan: &Plan,
+    root: &Path,
+    view: View,
+    range: Range<Frame>,
+    out: &Path,
+    spec: &EncodeSpec,
+    decode: DecodeConfig,
+) -> Result<RenderReport, ExecError> {
+    let mut renderer = Renderer::new(plan.clone(), root, view.clone(), decode);
+    let window = renderer.window(range.clone())?;
+    let mut encoder = Encoder::open(out, spec)?;
+    let mut frames = 0u64;
+    {
+        let iterator = renderer.frames(range)?;
+        for canvas in iterator {
+            let canvas = canvas?;
+            encoder.write(&canvas)?;
+            frames += 1;
+        }
+    }
+    encoder.finish()?;
+    let bytes = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+    Ok(RenderReport {
+        window,
+        view: view.describe(),
+        frames,
+        decoders_opened: renderer.decoders_opened,
+        bytes,
+    })
+}

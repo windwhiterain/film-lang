@@ -1,0 +1,458 @@
+//! `film-exec` — the frame-level compositor.
+//!
+//! One function, with different arguments, is the whole execution model:
+//!
+//! ```text
+//! render(frames: Range<Frame>) -> impl Iterator<Item = Canvas>
+//! ```
+//!
+//! | output | call |
+//! |---|---|
+//! | delivery | `render(0..total)` at 1.0x |
+//! | preview contact sheet | `render(a..b)` at 0.25x |
+//! | cut-neighbourhood triptych | `render(a-1..b+1)` at 0.5x |
+//!
+//! That is SPEC C13, and it is not a convention that reviewers are trusted to
+//! uphold: [`Renderer::frames`] is the only way to obtain a frame, so a preview
+//! cannot diverge from delivery even by accident. [`render`] is the same function
+//! under the name the SPEC uses.
+//!
+//! # Why pull-based
+//!
+//! The old renderer emitted one `-filter_complex` per film. FFmpeg allocates a
+//! frame pool per filter link when it configures the graph, so peak memory was
+//! `O(link count)` — measured at 7813 MB for one film — and an over-long animated
+//! shot could not be split at all, because splitting it meant cutting the shot.
+//! Pulling removes the class: frame *N* is computed on demand, and only the layers
+//! alive at *N* exist at any moment. Peak memory is `O(live layers)`, which does
+//! not move with film length, shot count or keyframe count.
+//!
+//! That claim is only true if it is enforced, so it is enforced in three places
+//! and pinned by tests in `crates/film-exec/tests/`:
+//!
+//! * [`decode`] — one subprocess per live source, feeding a **bounded** channel.
+//!   An unbounded queue would let a reader thread drain the whole asset into RAM
+//!   and the premise would be false while the code still looked right.
+//! * [`schedule`] — the active set comes from an event cursor, not a scan.
+//! * [`ledger`] — the arithmetic is `i128`, so a long film cannot accumulate
+//!   error either. Peak memory and accumulated error are the same failure in
+//!   different units.
+//!
+//! # The frame ledger
+//!
+//! A preview of `[a, b)` does not start at timeline frame zero. Every [`Canvas`]
+//! therefore carries the timeline frame it is ([`Canvas::timeline`]), and
+//! [`ledger::FrameLedger::origin`] is the window's `frame_origin`. A consumer that
+//! wants to know which frame of the film it is holding has to read it, because
+//! counting is wrong — and counting is exactly how the old range render reported
+//! every quality-gate finding at a plausible-looking, entirely incorrect
+//! timecode.
+//!
+//! # Module layout
+//!
+//! | module | what it decides |
+//! |---|---|
+//! | [`plan`] | IR -> resolved layers, z-order, geometry, source mapping. Pure. |
+//! | [`ledger`] | exact integer time arithmetic, and `frame_origin` |
+//! | [`schedule`] | frame -> active layer set, by event cursor |
+//! | [`decode`] | ffmpeg as a codec: subprocess, bounded channel, chroma boundary |
+//! | [`encode`] | ffmpeg as a codec: subprocess, bitexact flags |
+//! | [`render`] | the pull loop |
+//!
+//! Geometry, transitions, motion, grading, audio and captions are later phases.
+//! This phase renders static clips with hard cuts, and says so loudly rather than
+//! degrading anything quietly — see [`plan::Plan::notes`] and [`ExecError::Unimplemented`].
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use film_ir::Frame;
+use film_render::colour::{Rgb, WorkingSpace};
+use film_render::numeric;
+use serde::{Deserialize, Serialize};
+
+use crate::ledger::MAX_CLIP_FRAMES;
+
+pub mod decode;
+pub mod encode;
+pub mod ledger;
+pub mod plan;
+pub mod render;
+pub mod schedule;
+
+pub use decode::{DecodeConfig, Decoder};
+pub use encode::{EncodeSpec, Encoder};
+pub use ledger::{FrameLedger, LayerTiming, SourceTracker};
+pub use plan::{Layer, Plan, SpeedSpec};
+pub use render::{Frames, Renderer};
+pub use schedule::{Active, Schedule, Span};
+
+/// Everything that can go wrong on the way from IR to pixels.
+///
+/// Every variant names the thing that was wrong and, where a person can act on
+/// it, the clip or track it belongs to (SPEC C7: an agent auditing a report
+/// should be able to point at a field, not at a stack).
+#[derive(Debug, thiserror::Error)]
+pub enum ExecError {
+    #[error("clip `{clip}` references unknown asset `{asset}`")]
+    UnknownAsset { clip: String, asset: String },
+
+    #[error("speed must be a positive finite number, got {speed}")]
+    SpeedNotPositive { speed: f64 },
+
+    #[error("speed {speed} is outside the range the ledger can hold exactly")]
+    SpeedOutOfRange { speed: f64 },
+
+    #[error("clip `{clip}` has a speed curve with no keys: its rate is undefined")]
+    EmptySpeedCurve { clip: String },
+
+    #[error("clip would run {frames} frames, past the ledger's ceiling of {MAX_CLIP_FRAMES}")]
+    ClipTooLong { frames: String },
+
+    /// A clip placed so close to the end of `i64` that its last frame is not
+    /// representable. The error exists because the alternative is spectacular:
+    /// `at + len` wraps negative, the layer schedules itself *before* the window
+    /// starts, and the render produces a short file that reports success.
+    #[error(
+        "clip `{clip}` at frame {at} running {len} frames ends past the largest frame \
+         representable ({MAX_CLIP_FRAMES} is also the ledger's clip ceiling)"
+    )]
+    TimelineOverflow { clip: String, at: i64, len: i64 },
+
+    #[error("exact time arithmetic overflowed while computing {what} at local frame {layer_local}")]
+    ArithmeticOverflow {
+        what: &'static str,
+        layer_local: i64,
+    },
+
+    #[error(
+        "a layer was asked for local frame {to} after it had already advanced to {from}; \
+         frames only advance"
+    )]
+    BackwardsQuery { from: i64, to: i64 },
+
+    #[error("clip `{clip}`: {source}")]
+    Clip {
+        clip: String,
+        #[source]
+        source: Box<ExecError>,
+    },
+
+    #[error("`{0}` was not found on PATH")]
+    ToolMissing(String),
+
+    #[error("`{tool}` exited with {code}\n{stderr}")]
+    ToolFailed {
+        tool: String,
+        code: i32,
+        stderr: String,
+    },
+
+    /// The decoder ran out of frames before the clip's last one.
+    ///
+    /// Its own variant because FFmpeg will not report it: a short `-ss`, an
+    /// `image2` sequence with a hole in its numbering, or a stale in-point all
+    /// produce a clean exit and a short render. C11 makes frame-sequence
+    /// completeness film-lang's job, and this is that job's failure.
+    #[error(
+        "asset `{asset}` ended after {got} frame(s) but clip `{clip}` needs source frame \
+         {wanted}; the source is shorter than the IR says"
+    )]
+    SourceTooShort {
+        asset: String,
+        clip: String,
+        wanted: Frame,
+        got: Frame,
+    },
+
+    #[error("no usable video track: every video track is muted or empty")]
+    NoVideoTrack,
+
+    /// Something this phase does not do, named so the operator is not left to find
+    /// it in the output.
+    ///
+    /// A separate variant because the project's rule is that unimplemented means
+    /// error: SPEC lists the old renderer's silent no-ops (`Motion.x` connected but
+    /// inert, `Sendcmd` landing frames at irregular offsets) as defects, and a
+    /// warning nobody reads is the same defect with better manners.
+    #[error("not implemented in this phase: {what} ({phase})\n  {detail}")]
+    Unimplemented {
+        what: &'static str,
+        phase: &'static str,
+        detail: String,
+    },
+
+    #[error("scale must be a positive rational, got {num}/{den}")]
+    BadScale { num: u32, den: u32 },
+
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl ExecError {
+    /// Name the clip an arithmetic failure belongs to.
+    pub fn in_clip(self, clip: &str) -> ExecError {
+        match self {
+            ExecError::Clip { .. } | ExecError::UnknownAsset { .. } => self,
+            other => ExecError::Clip {
+                clip: clip.to_string(),
+                source: Box::new(other),
+            },
+        }
+    }
+}
+
+/// An integer scale for an output view, e.g. `1/4` for a contact sheet.
+///
+/// A rational rather than an `f64` because the output *size* must be a whole
+/// number of pixels decided identically on every machine (SPEC C3). At 1080p,
+/// `0.25` in binary floating point is `0.250000000000000`, and a size computed
+/// from it and rounded differently would be a different canvas on a different
+/// machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scale {
+    pub num: u32,
+    pub den: u32,
+}
+
+impl Scale {
+    pub const FULL: Scale = Scale { num: 1, den: 1 };
+
+    pub fn new(num: u32, den: u32) -> Result<Scale, ExecError> {
+        if num == 0 || den == 0 {
+            return Err(ExecError::BadScale { num, den });
+        }
+        let divisor = gcd(num as u64, den as u64) as u32;
+        Ok(Scale {
+            num: num / divisor,
+            den: den / divisor,
+        })
+    }
+
+    /// A view's pixel size, even-ized by the rule the whole project uses.
+    pub fn size(&self, canvas: (u32, u32)) -> (u32, u32) {
+        let w = (canvas.0 as u64 * self.num as u64 / self.den as u64) as f64;
+        let h = (canvas.1 as u64 * self.num as u64 / self.den as u64) as f64;
+        // `even_pixel` has a floor of 2, so a scale that would take a view below
+        // two pixels lands on two rather than on zero.
+        (
+            numeric::even_pixel(w).min(canvas.0),
+            numeric::even_pixel(h).min(canvas.1),
+        )
+    }
+}
+
+impl Default for Scale {
+    fn default() -> Self {
+        Scale::FULL
+    }
+}
+
+impl std::fmt::Display for Scale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}x", self.num as f64 / self.den as f64)
+    }
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// What an output of this render looks like: a size and a working space.
+///
+/// A view is not a quality setting. It is the other half of the `render` call,
+/// and the reason a preview is the *same code* as a delivery rather than a
+/// smaller one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    pub width: u32,
+    pub height: u32,
+    pub scale: Scale,
+    /// The domain the compositor's arithmetic happens in (SPEC §3). Declared,
+    /// not detected: the same IR must render the same pixels on two machines.
+    pub working: WorkingSpace,
+}
+
+impl View {
+    /// Full-size delivery.
+    pub fn delivery(canvas: (u32, u32)) -> View {
+        View {
+            width: canvas.0,
+            height: canvas.1,
+            scale: Scale::FULL,
+            working: WorkingSpace::Linear,
+        }
+    }
+
+    /// A scaled view of the same canvas.
+    pub fn scaled(canvas: (u32, u32), scale: Scale, working: WorkingSpace) -> View {
+        let (width, height) = scale.size(canvas);
+        View {
+            width,
+            height,
+            scale,
+            working,
+        }
+    }
+
+    pub fn pixels(&self) -> usize {
+        self.width as usize * self.height as usize
+    }
+
+    /// A one-line statement of the view, for reports.
+    pub fn describe(&self) -> ViewReport {
+        ViewReport {
+            width: self.width,
+            height: self.height,
+            scale: format!("{}/{}", self.scale.num, self.scale.den),
+            working: match self.working {
+                WorkingSpace::Linear => "linear",
+                WorkingSpace::GammaSrgb => "gamma_srgb",
+            }
+            .to_string(),
+        }
+    }
+}
+
+/// A serialisable statement of a view. `WorkingSpace` has no serde form of its
+/// own, so it is named rather than encoded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewReport {
+    pub width: u32,
+    pub height: u32,
+    pub scale: String,
+    pub working: String,
+}
+
+/// One rendered frame of the film, at one size, in one working space.
+///
+/// The `f32` payload is **working-space RGB**, interleaved, normalised to
+/// `0..=1` and deliberately not clamped: an out-of-range value is a real value a
+/// later stage may want to see, and clamping here would hide the matrix's own
+/// error. [`Canvas::rgb8`] applies the write boundary — `encode` then quantise —
+/// for a consumer that wants 8-bit codes.
+///
+/// `timeline` is the point of the type. A frame produced by a range render is not
+/// frame zero of that range, so the timeline frame travels with the pixels; see
+/// [`FrameLedger::origin`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Canvas {
+    pub timeline: Frame,
+    pub width: u32,
+    pub height: u32,
+    pub working: WorkingSpace,
+    pub rgb: Vec<f32>,
+}
+
+impl Canvas {
+    /// An empty canvas at the start of a film. Black, zero alpha, ready to be
+    /// painted into.
+    pub fn blank(view: &View, timeline: Frame) -> Canvas {
+        Canvas::sized(view.width, view.height, view.working, timeline)
+    }
+
+    /// The same, without needing a [`View`].
+    pub fn sized(width: u32, height: u32, working: WorkingSpace, timeline: Frame) -> Canvas {
+        Canvas {
+            timeline,
+            width,
+            height,
+            working,
+            rgb: vec![0.0; width as usize * height as usize * 3],
+        }
+    }
+
+    pub fn pixels(&self) -> usize {
+        self.width as usize * self.height as usize
+    }
+
+    /// The working values, exactly as composited.
+    pub fn working_values(&self) -> &[f32] {
+        &self.rgb
+    }
+
+    /// One pixel, in the working space.
+    pub fn pixel(&self, x: u32, y: u32) -> Option<Rgb> {
+        let i = ((y as usize) * self.width as usize + x as usize).checked_mul(3)?;
+        Some(Rgb {
+            r: *self.rgb.get(i)?,
+            g: *self.rgb.get(i + 1)?,
+            b: *self.rgb.get(i + 2)?,
+        })
+    }
+
+    /// The pixel as a consumer outside the compositor sees it: 8-bit, encoded.
+    ///
+    /// This is the only place the write boundary is applied for a byte
+    /// comparison, and both steps are the pinned ones from `film_render::colour`:
+    /// `WorkingSpace::encode` then `quantize_code`.
+    pub fn rgb8(&self) -> Vec<u8> {
+        self.rgb
+            .iter()
+            .map(|v| film_render::colour::quantize_code(self.working.encode(*v) * 255.0))
+            .collect()
+    }
+
+    /// A short digest of the pixels, for a report or a regression note.
+    pub fn checksum(&self) -> u64 {
+        // FNV-1a over the raw f32 bits, so a change of one bit anywhere in the
+        // frame changes it.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for v in &self.rgb {
+            for byte in v.to_bits().to_le_bytes() {
+                hash ^= byte as u64;
+                hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        hash
+    }
+}
+
+/// Locate an external tool, honouring `FILM_LANG_<NAME>` first.
+///
+/// The same contract `film_media::exec::tool_path` offers, duplicated rather than
+/// called: SPEC §5.1 makes `cli -> {exec, gate, media} -> ir` a one-way
+/// dependency graph, and `film-media` is not below `film-exec`. Eleven lines is
+/// a cheaper price than an edge that points the wrong way for the rest of the
+/// rewrite.
+pub fn tool_path(name: &str) -> Result<PathBuf, ExecError> {
+    let var = format!("FILM_LANG_{}", name.to_uppercase());
+    if let Ok(p) = std::env::var(&var) {
+        if !p.trim().is_empty() {
+            return Ok(PathBuf::from(p));
+        }
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        for candidate in tool_candidates(name, &dir) {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(ExecError::ToolMissing(name.to_string()))
+}
+
+/// Bare name, then the Windows executable extension: a tool installed by either
+/// spelling is the tool.
+fn tool_candidates(name: &str, dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if cfg!(windows) {
+        out.push(dir.join(format!("{name}.exe")));
+    }
+    out.push(dir.join(name));
+    out
+}
+
+/// SPEC C13 under the name the SPEC uses it.
+///
+/// A thin alias over [`Renderer::frames`], which is the only implementation. It
+/// exists so the shape `render(frames: Range<Frame>) -> impl Iterator<Item =
+/// Canvas>` is a real function in this crate rather than a description of one,
+/// and so a reviewer grepping for the entry point finds exactly one.
+pub fn render<'a>(
+    renderer: &'a mut Renderer,
+    frames: Range<Frame>,
+) -> Result<impl Iterator<Item = Result<Canvas, ExecError>> + 'a, ExecError> {
+    renderer.frames(frames)
+}

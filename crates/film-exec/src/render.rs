@@ -341,7 +341,7 @@ impl Frames<'_> {
 }
 
 /// What a completed file render reports.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RenderReport {
     /// The window that was rendered, origin included.
     pub window: crate::ledger::WindowReport,
@@ -351,14 +351,45 @@ pub struct RenderReport {
     /// Layers whose decoders were opened over the whole render.
     pub decoders_opened: u64,
     pub bytes: u64,
+    /// What the audio came out as, or `None` for a film with no beds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioReport>,
 }
 
-/// Render a window to a file.
+/// What one mixdown produced, for a report.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AudioReport {
+    /// The timeline frame this mixdown starts at.
+    ///
+    /// The same number as `window.origin`, repeated because a consumer of the
+    /// audio has to be able to read it **from the audio**: counting frames into
+    /// a mixdown is exactly how the old gates reported every finding at a
+    /// plausible-looking and entirely wrong timecode.
+    pub origin: i64,
+    /// Samples in the mix: `samples_for_frames` of the window length, always.
+    pub samples: usize,
+    /// How many beds contributed at least one sample.
+    pub beds: usize,
+    /// Largest absolute sample in the sum, before the codec.
+    pub peak: f64,
+    /// Integrated loudness in LUFS after normalisation, or `None` for silence.
+    pub integrated_lufs: Option<f64>,
+}
+
+/// Render a window to a file, with audio.
 ///
 /// **Not a second render path.** It is [`Renderer::frames`] with an encoder
 /// attached at the end of the loop, so the pixels of a delivery and of a preview
 /// come from the same composite by construction. The only thing a file adds is a
 /// sink.
+///
+/// The mixdown is built **first**, over the same window, and handed to the
+/// encoder as an already-finished input. That ordering is C16: every audio
+/// decision is made on samples in `crate::audio` before a codec touches
+/// anything. It is also what carries the window's origin into the audio — a bed
+/// is placed relative to `frame_origin`, so a range render's mixdown is the
+/// audio of `[a, b)` and not of the whole film with its first `a` frames cut
+/// off the front.
 pub fn render_to_file(
     plan: &Plan,
     root: &Path,
@@ -370,7 +401,18 @@ pub fn render_to_file(
 ) -> Result<RenderReport, ExecError> {
     let mut renderer = Renderer::new(plan.clone(), root, view.clone(), decode);
     let window = renderer.window(range.clone())?;
-    let mut encoder = Encoder::open(out, spec)?;
+    // The mixdown is resolved from the ledger, not from `range`: the ledger is
+    // what clamps the window to the film, and mixing a range the plan does not
+    // have would put audio past the picture's last frame.
+    let ledger = FrameLedger::new(plan, range.clone())?;
+    let mixdown = build_mixdown(plan, root, &ledger, out)?;
+
+    let mut spec = spec.clone();
+    spec.audio = mixdown.as_ref().map(|m| {
+        crate::encode::AudioInput::new(m.path.clone(), m.format, audio_codec_for(&spec.container))
+    });
+
+    let mut encoder = Encoder::open(out, &spec)?;
     let mut frames = 0u64;
     {
         let iterator = renderer.frames(range)?;
@@ -388,5 +430,75 @@ pub fn render_to_file(
         frames,
         decoders_opened: renderer.decoders_opened,
         bytes,
+        audio: mixdown.map(|m| m.report),
     })
+}
+
+/// The audio codec a container can actually hold.
+///
+/// Named here rather than left to the caller because getting it wrong is a
+/// **post-encode** failure: ffmpeg accepts `aac` into an `mp4` and refuses it
+/// into a `mkv` with a container-support error, which is a confusing way to
+/// learn a codec list.
+fn audio_codec_for(container: &str) -> &'static str {
+    match container {
+        "wav" => "pcm_s16le",
+        "flac" => "flac",
+        _ => "aac",
+    }
+}
+
+/// A mixdown on disk, and what it turned out to be.
+struct StagedMixdown {
+    path: PathBuf,
+    format: crate::audio::AudioFormat,
+    report: AudioReport,
+}
+
+/// Mix the window and write the result where the encoder can read it.
+///
+/// `None` for a film with no beds: there is no audio to write, and inventing an
+/// empty stream would put a track of silence in a file whose document said the
+/// film was silent.
+fn build_mixdown(
+    plan: &Plan,
+    root: &Path,
+    ledger: &FrameLedger,
+    out: &Path,
+) -> Result<Option<StagedMixdown>, ExecError> {
+    if plan.beds.is_empty() {
+        return Ok(None);
+    }
+    let format = crate::audio::AudioFormat::default();
+    let mix = crate::audio::mixdown::mixdown(
+        plan,
+        ledger.range(),
+        format,
+        root,
+        Some(plan.audio.integrated_lufs),
+    )?;
+    // Beside the output rather than in a temp directory: writing outside the
+    // project is not allowed here, and the file only has to outlive this call
+    // long enough for the encoder to open it.
+    let path = sibling(out, "mixdown.f32le");
+    crate::audio::codec::encode_raw(&mix.samples, &path, format)?;
+
+    Ok(Some(StagedMixdown {
+        path,
+        format,
+        report: AudioReport {
+            origin: mix.origin.0,
+            samples: mix.report.samples,
+            beds: mix.report.beds,
+            peak: mix.report.peak,
+            integrated_lufs: mix.loudness,
+        },
+    }))
+}
+
+/// A path beside `out`, so the mixdown is written in one place and named there.
+fn sibling(out: &Path, name: &str) -> PathBuf {
+    out.parent()
+        .map(|d| d.join(name))
+        .unwrap_or_else(|| PathBuf::from(name))
 }

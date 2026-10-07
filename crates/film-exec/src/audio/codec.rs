@@ -188,6 +188,73 @@ pub fn encode_args(out: &Path, format: AudioFormat, audio_codec: &str) -> Vec<St
     ]
 }
 
+/// Write samples as a **raw, unencoded** block for a later mux.
+///
+/// **No lossy codec, on purpose.** The mixdown's whole point (SPEC C16) is that
+/// every audio decision is made on `f64` samples before anything compresses
+/// them, so the stage between the mix and the muxer must not re-encode: a round
+/// trip through AAC here and then through the output codec again would quantise
+/// the sum twice, and the loudness the gate measures would be the loudness of
+/// two lossy passes rather than of the mix. `f32le` in a `.f32le` file is a
+/// container ffmpeg reads directly as the second input of the real encode.
+///
+/// `pcm_f32le` is the codec *name* for `f32le`; naming it explicitly is what
+/// keeps the file from being probed as something else.
+pub fn encode_raw(samples: &Samples, out: &Path, format: AudioFormat) -> Result<(), ExecError> {
+    let args = vec![
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+        "-f".into(),
+        "f32le".into(),
+        "-ar".into(),
+        format.sample_rate.to_string(),
+        "-ac".into(),
+        format.ac_argument(),
+        "-i".into(),
+        "pipe:0".into(),
+        "-c:a".into(),
+        "pcm_f32le".into(),
+        // **Named on the way out too.** ffmpeg picks an output muxer from the
+        // filename extension, and it has no muxer registered for `.f32le`; told
+        // nothing it exits with "Unable to choose an output format for ...". A
+        // `mixdown.f32le` that does not exist is then a `BrokenPipe` on the
+        // *video* pipe several steps later, which names neither the file nor
+        // the reason.
+        "-f".into(),
+        "f32le".into(),
+        out.display().to_string(),
+    ];
+    let exe = tool_path("ffmpeg")?;
+    let mut child = Command::new(&exe)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(ExecError::Io)?;
+    {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| ExecError::Io(std::io::Error::other("ffmpeg stdin is closed")))?;
+        stdin
+            .write_all(&samples.to_f32le())
+            .map_err(ExecError::Io)?;
+    }
+    let out = child.wait_with_output().map_err(ExecError::Io)?;
+    if !out.status.success() {
+        return Err(ExecError::ToolFailed {
+            tool: "ffmpeg".to_string(),
+            code: out.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn run_capture(tool: &str, args: &[String]) -> Result<Vec<u8>, ExecError> {
     let exe = tool_path(tool)?;
     let mut child = Command::new(&exe)

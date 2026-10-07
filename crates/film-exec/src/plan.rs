@@ -24,11 +24,12 @@
 
 use std::collections::HashMap;
 
-use film_ir::{Curve, Film, Fps, Frame, MediaKind, TrackKind};
+use film_ir::{AudioTarget, Curve, Film, Fps, Frame, KeyValue, MediaKind, Track, TrackKind};
 use serde::{Deserialize, Serialize};
 
 use crate::ExecError;
 use crate::blend::{BlendMode, Join, JoinKind};
+use crate::captions::{self, Captions};
 use crate::colour::{ChromaSiting, Range as CodeRange, WorkingSpace, YuvMatrix};
 use crate::geom::TransformTrack;
 use crate::grade::Grade;
@@ -365,6 +366,172 @@ impl Layer {
     }
 }
 
+/// One clip's audio, resolved: everything the mix needs, decided here.
+///
+/// **A bed, not a layer.** A [`Layer`] is a picture: it has a rectangle, a blend
+/// mode and a place in the z-order. A bed has none of those — it is a span of
+/// timeline and a gain curve, and it is summed with every other bed rather than
+/// painted over one. Keeping them separate types is what stops the two from
+/// being conflated later, which would be the filtergraph mistake in a new coat.
+///
+/// The gain is a [`Curve`] in **decibels** rather than a `gain_db: f64`, and that
+/// is the whole reason a `Volume` and an `AudioFade` can both be expressed. The
+/// old renderer had `volume=gain_db` and `afade=t=out:st=..:d=..` as two filters
+/// with no way to say both at once, so a clip could be faded *or* attenuated but
+/// not faded-and-attenuated, and there was no curve in either. A fade here is
+/// just a pair of extra keys, and `GainCurve` — which holds decibels and converts
+/// on read — interpolates the ramp in the domain where a fade is linear.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioBed {
+    /// The clip this bed came from. SPEC C7: an agent auditing a refusal should be
+    /// able to point at a clip.
+    pub clip_id: String,
+    pub track_id: String,
+    /// Timeline placement, identical to the layer's: `[at, at + len)`.
+    pub at: Frame,
+    /// From the ledger, the same function the picture layer used, so the two
+    /// cannot disagree about how long a clip runs.
+    pub len: Frame,
+    pub src_in: Frame,
+    pub src_out: Frame,
+    pub asset_id: String,
+    /// Exactly as the IR spells it, for the same reason a layer's is: a plan
+    /// stays portable and `--plan-only` never depends on a working directory.
+    pub asset_path: String,
+    pub asset_fps: Fps,
+    /// Quantised once, here, by the same rule the picture layers use.
+    pub speed: SpeedSpec,
+    /// This bed's gain over the programme, in decibels. Always at least one key.
+    pub gain_db: Curve,
+}
+
+impl AudioBed {
+    /// The first timeline frame after this bed's last.
+    pub fn end(&self) -> Frame {
+        Frame(self.at.0 + self.len.0)
+    }
+
+    /// The clip-local frame a timeline frame lands on, for a gain lookup.
+    pub fn local_of(&self, timeline: Frame) -> Frame {
+        Frame(timeline.0 - self.at.0)
+    }
+
+    /// The timing arithmetic, from the same constructor the picture layer uses.
+    pub fn timing(&self, film_fps: Fps) -> Result<LayerTiming, ExecError> {
+        LayerTiming::new(
+            self.at,
+            self.src_in,
+            self.src_out,
+            self.asset_fps,
+            film_fps,
+            self.speed.clone(),
+        )
+    }
+}
+
+/// The gain curve a clip's audio filters describe, in decibels.
+///
+/// **`Volume` and `AudioFade` are one curve, not two filters.** A clip that asks
+/// for a constant `-6 dB` *and* a one-second fade-in gets a curve that starts at
+/// `-inf` and settles at `-6`, not a `volume` filter the fade then multiplies
+/// into something else. The order matters: the fade is expressed *in decibels on
+/// top of* the constant, so a fade's endpoints are exact.
+///
+/// Fades are clamped to the clip's own length. An `afade` longer than the clip
+/// was a real ffmpeg behaviour — the fade simply never completed — and clamping
+/// reproduces it without handing ffmpeg a filter, and without a curve whose last
+/// key is past the end of the programme.
+fn gain_db_from_filters(filters: &[film_ir::Filter], len: Frame, film_fps: Fps) -> Curve {
+    let mut constant = 0.0f64;
+    let mut fade_in: Option<f64> = None;
+    let mut fade_out: Option<f64> = None;
+    for filter in filters {
+        match filter {
+            film_ir::Filter::Volume { gain_db } => constant += *gain_db,
+            film_ir::Filter::AudioFade { in_secs, out_secs } => {
+                if let Some(s) = in_secs {
+                    fade_in = Some(fade_in.map_or(*s, |a: f64| a.max(*s)));
+                }
+                if let Some(s) = out_secs {
+                    fade_out = Some(fade_out.map_or(*s, |a: f64| a.max(*s)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // A fade's endpoints are silence and full level, so in decibels they are
+    // `-inf` and `0`. `-inf` is not representable as a usable key -- it becomes
+    // NaN through `10^(x/20)` on the way back out, and `0.0 * NaN` is the NaN
+    // the encoder refuses a stream with. So the floor is a silence that is
+    // actually silent: -200 dB is 1e-10, which quantises to zero in 16-bit and
+    // is 200 dB below the programme.
+    const SILENCE_DB: f64 = -200.0;
+    let mut keys: Vec<KeyValue> = Vec::new();
+    let out_frames = fade_frames(fade_out, len, film_fps);
+    let in_frames = fade_frames(fade_in, len, film_fps);
+    if in_frames.0 > 0 {
+        keys.push(KeyValue {
+            at: Frame(0),
+            value: SILENCE_DB,
+        });
+        keys.push(KeyValue {
+            at: Frame(in_frames.0),
+            value: constant,
+        });
+    }
+    if out_frames.0 > 0 {
+        keys.push(KeyValue {
+            at: Frame((len.0 - out_frames.0).max(0)),
+            value: constant,
+        });
+        keys.push(KeyValue {
+            at: Frame(len.0),
+            value: SILENCE_DB,
+        });
+    }
+    if keys.is_empty() {
+        keys.push(KeyValue {
+            at: Frame(0),
+            value: constant,
+        });
+    }
+    // E028's own rule: ordered by `at`, no duplicates. A fade-in and a fade-out
+    // that meet exactly on one frame is a legitimate ask — the clip is silent
+    // throughout — so the tie is broken on value and the duplicate dropped,
+    // rather than refusing a curve the IR can express.
+    keys.sort_by(|a, b| a.at.0.cmp(&b.at.0).then(a.value.total_cmp(&b.value)));
+    keys.dedup_by(|a, b| a.at == b.at);
+    Curve {
+        timebase: film_ir::Timebase::SourceFrame,
+        interp: film_ir::Interp::Linear,
+        keys,
+    }
+}
+
+/// A fade's duration in seconds, as whole timeline frames, clamped to `len`.
+///
+/// Seconds because that is the unit `Filter::AudioFade` speaks, frames because
+/// that is the unit everything downstream counts in (SPEC C1). `film_fps` is a
+/// required argument and not something this derives: a frame count alone does
+/// not say what a second is, and a fade silently collapsed to zero frames is a
+/// fade that does not exist.
+fn fade_frames(secs: Option<f64>, len: Frame, film_fps: Fps) -> Frame {
+    let Some(s) = secs else {
+        return Frame(0);
+    };
+    if !(s.is_finite() && s > 0.0) {
+        return Frame(0);
+    }
+    // `s * num / den` frames, taken through microseconds so the product stays an
+    // integer. A microsecond is 1/2000 of a frame at 24 fps, so the rounding
+    // this introduces is not a number any fade can express.
+    const PER_SECOND: i128 = 1_000_000;
+    let micros = (s * PER_SECOND as f64).round() as i128;
+    let frames = micros * film_fps.num as i128 / (PER_SECOND * film_fps.den as i128).max(1);
+    Frame(i64::try_from(frames).unwrap_or(i64::MAX).clamp(0, len.0))
+}
+
 /// A compiled film: resolved layers in z-order, with the timeline's own numbers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
@@ -380,6 +547,18 @@ pub struct Plan {
     pub total: Frame,
     /// Ascending `z`.
     pub layers: Vec<Layer>,
+    /// Every clip on an unmuted audio track, resolved into a bed. Empty for a
+    /// silent film, and **not** a note saying so: the mix is the authority on
+    /// what a film's audio is, and an empty vector here is the statement.
+    pub beds: Vec<AudioBed>,
+    /// The loudness the film is delivered at, carried so a mixdown can hit it
+    /// before the codec rather than after.
+    pub audio: AudioTarget,
+    /// Every caption track's cues, in track order. Empty for a film with no
+    /// captions, and **not** a note saying so: a cue list is the statement, and
+    /// `--plan-only` serialises it for an agent to audit before anything is
+    /// drawn.
+    pub captions: Vec<Captions>,
     /// Things this phase does not do, in words, so a caller can print them
     /// rather than discover them as a missing audio stream in the output file.
     pub notes: Vec<String>,
@@ -412,6 +591,8 @@ impl Plan {
 
         let canvas = numeric::canvas(film.meta.width, film.meta.height);
         let mut layers: Vec<Layer> = Vec::new();
+        let mut beds: Vec<AudioBed> = Vec::new();
+        let mut cues: Vec<Captions> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
         let mut total = Frame(0);
         // `(layer slot, kind, frames)` for every join a clip declares, wired to
@@ -425,25 +606,23 @@ impl Plan {
             match track.kind {
                 TrackKind::Video => {}
                 TrackKind::Caption => {
-                    return Err(ExecError::Unimplemented {
-                        what: "a caption track with clips",
-                        phase: "captions are Phase 6",
-                        detail: format!(
-                            "track `{}` carries {} caption clip(s); a caption track is not \
-                             dropped silently",
-                            track.id,
-                            track.clips.len()
-                        ),
-                    });
+                    let on_track = captions::cues(track, film.meta.fps)?;
+                    if !on_track.is_empty() {
+                        cues.push(Captions {
+                            track_id: track.id.clone(),
+                            cues: on_track,
+                        });
+                    }
+                    continue;
                 }
                 TrackKind::Audio => {
-                    if !track.clips.is_empty() {
-                        notes.push(format!(
-                            "audio track `{}` ({} clip(s)) is not mixed in this phase; \
-                             Phase 5 owns audio and the output file carries no audio stream",
-                            track.id,
-                            track.clips.len()
-                        ));
+                    let mut ordered: Vec<&film_ir::Clip> = track.clips.iter().collect();
+                    ordered.sort_by_key(|c| c.at.0);
+                    for clip in ordered {
+                        if let Some(bed) = audio_bed(clip, &assets, track, film.meta.fps)? {
+                            total = total.max(bed.end());
+                            beds.push(bed);
+                        }
                     }
                     continue;
                 }
@@ -460,11 +639,21 @@ impl Plan {
             ordered.sort_by_key(|c| c.at.0);
 
             for clip in ordered {
+                // A caption body is either on a caption track, where it becomes
+                // a cue, or on a video track, where it is nothing. E010 refuses
+                // the second case in `film_ir::validate`; this is what is left
+                // when a film reaches the compositor without being validated, and
+                // it refuses rather than painting a caption as a picture.
                 if clip.is_caption() {
                     return Err(ExecError::Unimplemented {
                         what: "a caption body on a video track",
-                        phase: "captions are Phase 6",
-                        detail: format!("clip `{}`", clip.id),
+                        phase: "captions belong on a caption track",
+                        detail: format!(
+                            "clip `{}` sits on video track `{}` and carries a caption body; \
+                             a caption is text over the picture, and E010 refuses one that \
+                             is not on a `Caption` track",
+                            clip.id, track.id
+                        ),
                     });
                 }
                 // A transition the compositor does not implement is an error here
@@ -482,20 +671,21 @@ impl Plan {
                         _ => None,
                     },
                 };
-                // Filters are resolved into `geometry` and `grade` below, and only
-                // the ones this phase does not own are refused. The refusal names
-                // the filter rather than "a clip filter", because the geometry and
-                // grading filters used to be refused by exactly this block — a
-                // blanket refusal is what let `Motion.x` sit in a document for a
-                // release looking implemented.
+                // Audio filters are implemented — on the clips that have audio.
+                // This block is a *video* track, so there is no bed for them to
+                // apply to, and a filter with nothing to act on is a document
+                // error rather than an unimplemented one. Saying so stops the
+                // other half of the old defect: a `Volume` that compiles, renders
+                // and is then silently absent from the output.
                 for filter in &clip.filters {
-                    if let film_ir::Filter::Volume { .. } | film_ir::Filter::AudioFade { .. } =
-                        filter
-                    {
-                        return Err(ExecError::Unimplemented {
-                            what: "an audio filter on a clip",
-                            phase: "audio is a later phase",
-                            detail: format!("clip `{}` carries {filter:?}", clip.id),
+                    if matches!(
+                        filter,
+                        film_ir::Filter::Volume { .. } | film_ir::Filter::AudioFade { .. }
+                    ) {
+                        return Err(ExecError::AudioFilterWithoutAudio {
+                            clip: clip.id.clone(),
+                            track: track.id.clone(),
+                            filter: format!("{filter:?}"),
                         });
                     }
                 }
@@ -598,6 +788,22 @@ impl Plan {
             working.name(),
             layers.iter().filter(|l| l.join_in.is_some()).count()
         ));
+        if !beds.is_empty() {
+            notes.push(format!(
+                "{} audio bed(s) mixed in the f64 sample domain and summed, never averaged, \
+                 to a target of {} LUFS",
+                beds.len(),
+                film.audio.integrated_lufs
+            ));
+        }
+        if !cues.is_empty() {
+            notes.push(format!(
+                "{} caption track(s), {} cue(s) total; see the ASS document \
+                 `captions::document` for what will be drawn",
+                cues.len(),
+                cues.iter().map(|c| c.cues.len()).sum::<usize>()
+            ));
+        }
 
         Ok(Plan {
             name: film.meta.name.clone(),
@@ -606,6 +812,9 @@ impl Plan {
             working,
             total,
             layers,
+            beds,
+            audio: film.audio.clone(),
+            captions: cues,
             notes,
         })
     }
@@ -655,6 +864,57 @@ impl Plan {
         let sum: i64 = self.layers.iter().map(|l| l.len.0).sum();
         Frame((sum - self.total.0).max(0))
     }
+}
+
+/// Resolve one clip on an audio track into a bed.
+///
+/// `None` for a clip with nothing to contribute, which is a real case rather than
+/// an error: a caption track is not an audio track, and a clip whose asset
+/// declares no audio still has to occupy its slot on the timeline — which it
+/// does, as a silent bed, because the picture is what defines the film's length.
+///
+/// The length comes from the ledger, through the same constructor the picture
+/// layers use. A second copy of "how long is this clip" is a second opinion
+/// about the one number everything else depends on.
+fn audio_bed(
+    clip: &film_ir::Clip,
+    assets: &HashMap<&str, &film_ir::Asset>,
+    track: &Track,
+    film_fps: Fps,
+) -> Result<Option<AudioBed>, ExecError> {
+    if clip.is_caption() {
+        return Ok(None);
+    }
+    let asset = assets
+        .get(clip.asset.as_str())
+        .ok_or_else(|| ExecError::UnknownAsset {
+            clip: clip.id.clone(),
+            asset: clip.asset.clone(),
+        })?;
+    let speed = SpeedSpec::from_clip(clip)?;
+    let timing = LayerTiming::new(
+        clip.at,
+        clip.src_in,
+        clip.src_out,
+        asset.media.fps,
+        film_fps,
+        speed.clone(),
+    )
+    .map_err(|e| e.in_clip(&clip.id))?;
+    let len = timing.len();
+    Ok(Some(AudioBed {
+        clip_id: clip.id.clone(),
+        track_id: track.id.clone(),
+        at: clip.at,
+        len,
+        src_in: clip.src_in,
+        src_out: clip.src_out,
+        asset_id: asset.id.clone(),
+        asset_path: asset.path.clone(),
+        asset_fps: asset.media.fps,
+        speed,
+        gain_db: gain_db_from_filters(&clip.filters, len, film_fps),
+    }))
 }
 
 /// The validator codes the compositor refuses on.

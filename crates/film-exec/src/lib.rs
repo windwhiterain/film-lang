@@ -121,6 +121,7 @@ use crate::ledger::MAX_CLIP_FRAMES;
 
 pub mod audio;
 pub mod blend;
+pub mod captions;
 pub mod colour;
 pub mod decode;
 pub mod encode;
@@ -331,8 +332,7 @@ pub enum ExecError {
         to_secs: Option<f64>,
     },
 
-    // ------------------------------------------------- frame sequences (C11)
-    /// A frame sequence the files on disk do not support.
+    // ------------------------------------------------- frame sequences (C11)    /// A frame sequence the files on disk do not support.
     ///
     /// Its own variant because every one of these is a case where ffmpeg exits 0
     /// and writes a valid, wrong file: a pattern matching nothing renders empty,
@@ -344,6 +344,27 @@ pub enum ExecError {
         asset: String,
         pattern: String,
         problem: String,
+    },
+
+    // ----------------------------------------------------------------- audio
+    /// An audio filter on a clip that contributes no audio.
+    ///
+    /// **Not** `Unimplemented`: `Volume` and `AudioFade` are both implemented,
+    /// and on every clip that has audio they become the bed's gain curve. This
+    /// is the other case — a video-track clip, where there is no bed for the
+    /// filter to act on. It is its own variant because a film that carries one
+    /// compiles, renders, and produces a file whose audio ignores what the
+    /// document asked for, which is the silent degradation SPEC lists among the
+    /// old renderer's defects. Refusing names the clip and the track, so the
+    /// fix is a move from one track to the other.
+    #[error(
+        "clip `{clip}` on track `{track}` carries {filter}, and a `{track}` clip contributes \
+         no audio to mix. Put the filter on a clip on an `Audio` track"
+    )]
+    AudioFilterWithoutAudio {
+        clip: String,
+        track: String,
+        filter: String,
     },
 }
 

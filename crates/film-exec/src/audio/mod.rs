@@ -41,16 +41,24 @@
 //!
 //! # Where this plugs in
 //!
-//! [`mix::mix`] takes resolved [`mix::Bed`]s. Turning a [`crate::plan::Plan`]
-//! into beds is deliberately *not* in this phase: `Plan::compile` currently
-//! drops `TrackKind::Audio` with a note, and the note is a real statement about
-//! the current state of the renderer. Removing it belongs with the render loop
-//! that consumes the mixdown, not with the kernel that computes it.
+//! [`mixdown::mixdown`] is the seam. It takes a [`crate::plan::Plan`]'s
+//! [`crate::plan::AudioBed`]s, resolves each one that overlaps a render window,
+//! and sums them into exactly one window of samples. Two things it is careful
+//! about and that are worth stating where they are decided:
+//!
+//! * **The window's origin.** A range render of `[a, b)` does not start at
+//!   timeline frame zero, and a bed is placed at its position *relative to that
+//!   origin*. Getting this wrong is the same defect SPEC §8 records for the old
+//!   range render, in the other direction: every finding attached to a
+//!   plausible-looking and entirely wrong instant.
+//! * **The order.** Decode, then stretch, then gain, then sum, then normalise —
+//!   and every one of those is before the codec, which is C16's whole sentence.
 
 pub mod automation;
 pub mod codec;
 pub mod loudness;
 pub mod mix;
+pub mod mixdown;
 pub mod stretch;
 
 use film_ir::Fps;
@@ -59,6 +67,7 @@ use serde::{Deserialize, Serialize};
 pub use automation::GainCurve;
 pub use loudness::{ABSOLUTE_GATE_LUFS, Loudness, SILENCE_LUFS, integrated_lufs, normalise};
 pub use mix::{Bed, MixReport, mix};
+pub use mixdown::Mixdown;
 pub use stretch::{Stretch, stretch};
 
 /// How many samples a second, and how many of them are interleaved per frame.

@@ -105,7 +105,7 @@ use film_ir::{Curve, Frame, Timebase};
 use serde::{Deserialize, Serialize};
 
 use crate::Scale as ViewScale;
-use crate::colour::{Kernel, area_sample, bilinear_sample, kernel_for};
+use crate::colour::{BilinearAddress, Kernel, area_sample, bilinear_sample, kernel_for};
 use crate::numeric::{self, Finish};
 use crate::plan::Rect;
 use crate::property::Property;
@@ -362,7 +362,13 @@ impl Transform {
         };
         into.split_into_planes(layer, picture);
         let sampler = Sampler::new(&placement);
+        // One per draw, not one per pixel: the footprint is read from the
+        // placement's rotation and scale and from nothing else, so recomputing
+        // it inside the loop recomputed the same two numbers a third of a
+        // million times. `Sampler::new` already holds this pair.
+        let (half_x, half_y) = (sampler.half_x, sampler.half_y);
         let mut covered = 0u64;
+        let mut pixel = [0.0f32; 3];
 
         // The region can hang off the canvas, so the bounds are computed in `i64`
         // and clamped rather than added in `i32`: a pan of a very large number
@@ -379,17 +385,15 @@ impl Transform {
             for x in left..right {
                 let (x, y) = (x as f32, y as f32);
                 let (sx, sy) = placement.preimage(x + 0.5, y + 0.5);
-                let (half_x, half_y) = placement.footprint();
                 if !placement.touches_source(sx, sy, half_x, half_y) {
                     continue;
                 }
                 // Index space, which is what both kernels take.
                 let (ix, iy) = (sx - 0.5, sy - 0.5);
-                let pixel = (into.width as usize * y as usize + x as usize) * 3;
-                for channel in 0..3 {
-                    into.rgb[pixel + channel] = sampler.sample(&into.planes[channel], ix, iy);
-                }
-                into.covered[into.width as usize * y as usize + x as usize] = true;
+                let at = into.width as usize * y as usize + x as usize;
+                sampler.sample_rgb(&into.planes, ix, iy, &mut pixel);
+                into.rgb[at * 3..at * 3 + 3].copy_from_slice(&pixel);
+                into.covered[at] = true;
                 covered += 1;
             }
         }
@@ -1082,20 +1086,17 @@ impl Sampler {
             return 0.0;
         }
         let row = |y: usize| &plane[y * width..(y + 1) * width];
+
+        if self.kernel_y == Kernel::Bilinear {
+            let at = self.bilinear_position(ix, iy, width, height);
+            let low_sample = self.fetch_bilinear(&at, row(at.low));
+            return low_sample + (self.fetch_bilinear(&at, row(at.high)) - low_sample) * at.fraction;
+        }
+
         let across = |slice: &[f32]| match self.kernel_x {
             Kernel::Bilinear => bilinear_sample(slice, ix),
             Kernel::Area => area_sample(slice, ix - self.half_x, ix + self.half_x),
         };
-
-        if self.kernel_y == Kernel::Bilinear {
-            let floor = iy.floor();
-            let fraction = iy - floor;
-            let low = floor.clamp(0.0, height as f32 - 1.0) as usize;
-            let high = (floor + 1.0).clamp(0.0, height as f32 - 1.0) as usize;
-            let low_sample = across(row(low));
-            return low_sample + (across(row(high)) - low_sample) * fraction;
-        }
-
         let low = (iy - self.half_y).max(0.0);
         let high = (iy + self.half_y).min(height as f32);
         if high <= low {
@@ -1118,4 +1119,72 @@ impl Sampler {
         }
         weighted / weight
     }
+
+    /// All three planes at one source position.
+    ///
+    /// The three channels of a pixel share a source position, and every clamp,
+    /// floor, index and weight in a bilinear sample depends on that position
+    /// and the picture's shape rather than on the channel. Resolving it once
+    /// here and reading three planes against it is `sample`'s arithmetic with the
+    /// same operands in the same order — it is performed once rather than three
+    /// times, which is the whole of the saving and the whole of the risk.
+    ///
+    /// The area kernels fall through to [`Sampler::sample`], which stays their
+    /// only implementation.
+    fn sample_rgb(&self, planes: &[Vec<f32>; 3], ix: f32, iy: f32, out: &mut [f32; 3]) {
+        let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+        if width == 0
+            || height == 0
+            || self.kernel_x != Kernel::Bilinear
+            || self.kernel_y != Kernel::Bilinear
+        {
+            for (channel, plane) in planes.iter().enumerate() {
+                out[channel] = self.sample(plane, ix, iy);
+            }
+            return;
+        }
+        let at = self.bilinear_position(ix, iy, width, height);
+        for (channel, plane) in planes.iter().enumerate() {
+            let row = |y: usize| &plane[y * width..(y + 1) * width];
+            let low_sample = self.fetch_bilinear(&at, row(at.low));
+            out[channel] =
+                low_sample + (self.fetch_bilinear(&at, row(at.high)) - low_sample) * at.fraction;
+        }
+    }
+
+    /// A bilinear position: the two rows to read, the weight between them, and
+    /// the horizontal address, all independent of the channel.
+    fn bilinear_position(&self, ix: f32, iy: f32, width: usize, height: usize) -> BilinearPosition {
+        let floor = iy.floor();
+        let last = height as f32 - 1.0;
+        BilinearPosition {
+            across: BilinearAddress::resolve(ix, width),
+            low: floor.clamp(0.0, last) as usize,
+            high: (floor + 1.0).clamp(0.0, last) as usize,
+            fraction: iy - floor,
+            ix,
+        }
+    }
+
+    /// One row's contribution at an already-resolved bilinear position.
+    fn fetch_bilinear(&self, at: &BilinearPosition, row: &[f32]) -> f32 {
+        match self.kernel_x {
+            Kernel::Bilinear => at.across.lerp_from(row),
+            Kernel::Area => area_sample(row, at.ix - self.half_x, at.ix + self.half_x),
+        }
+    }
+}
+
+/// A bilinear sample's position, resolved once and reused across the channels.
+#[derive(Debug, Clone, Copy)]
+struct BilinearPosition {
+    /// Where this position falls inside a row of `Sampler::size.0` samples.
+    across: BilinearAddress,
+    /// The rows the vertical kernel reads.
+    low: usize,
+    high: usize,
+    /// How much of `high`'s row shows through, in `[0, 1)`.
+    fraction: f32,
+    /// The un-clamped horizontal coordinate, which only the area kernel reads.
+    ix: f32,
 }

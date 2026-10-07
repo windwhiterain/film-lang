@@ -34,7 +34,7 @@ mod space;
 
 pub use matrix::{ChromaSiting, Range, Rgb, Yuv, YuvMatrix};
 pub use resample::{
-    Kernel, area_sample, bilinear_sample, kernel_for, resample_plane, resample_row,
-    source_coordinate, upconvert_chroma_row,
+    BilinearAddress, Kernel, area_sample, bilinear_sample, kernel_for, resample_plane,
+    resample_row, source_coordinate, upconvert_chroma_row,
 };
 pub use space::{WorkingSpace, linear_to_srgb, quantize_code, srgb_to_linear};

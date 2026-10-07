@@ -70,6 +70,59 @@ pub fn source_coordinate(dst_index: u32, src_len: u32, dst_len: u32) -> f32 {
     (dst_index as f32 + 0.5) * src_len as f32 / dst_len as f32 - 0.5
 }
 
+/// One destination coordinate resolved against a source row.
+///
+/// This is [`bilinear_sample`] with the row's *values* left out: the clamp, the
+/// floor, the two indices and the weight between them are functions of the
+/// coordinate and the row's length alone, so three channels reading one source
+/// position resolve it once and then differ only in what they load.
+///
+/// Public because `geom`'s sampler has that same three-channel shape and has to
+/// agree with this to the last bit. Keeping the resolution here rather than
+/// beside the sampler is what makes that agreement structural instead of a
+/// promise: there is one definition of where a bilinear pixel centre is, and
+/// `bilinear_sample` is itself written in terms of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BilinearAddress {
+    lower_index: usize,
+    upper_index: usize,
+    fraction: f32,
+}
+
+impl BilinearAddress {
+    /// Resolve `coordinate` against a row of `len` samples.
+    ///
+    /// A zero-length row resolves to indices that address nothing, so a caller
+    /// must check the row is non-empty first — which is the check
+    /// [`bilinear_sample`] makes before resolving at all, and the one
+    /// `geom`'s sampler makes in its own guard.
+    pub fn resolve(coordinate: f32, len: usize) -> BilinearAddress {
+        let last = len.wrapping_sub(1) as f32;
+        let coordinate = coordinate.clamp(0.0, last);
+        let lower = coordinate.floor();
+        BilinearAddress {
+            lower_index: lower as usize,
+            upper_index: ((lower + 1.0).min(last)) as usize,
+            fraction: coordinate - lower,
+        }
+    }
+
+    /// The value at this position, read out of `row`.
+    ///
+    /// The same two loads and the same lerp in the same order as
+    /// [`bilinear_sample`], on an already-resolved position.
+    #[inline]
+    pub fn lerp_from(self, row: &[f32]) -> f32 {
+        self.lerp(row[self.lower_index], row[self.upper_index])
+    }
+
+    /// The value at this position, from the row's two neighbouring samples.
+    #[inline]
+    fn lerp(self, low: f32, high: f32) -> f32 {
+        low + self.fraction * (high - low)
+    }
+}
+
 /// One interpolated sample at a source coordinate.
 ///
 /// Clamps the coordinate to the source domain, not the indices: clamping the
@@ -94,13 +147,7 @@ pub fn bilinear_sample(src: &[f32], coordinate: f32) -> f32 {
     if src.is_empty() {
         return 0.0;
     }
-    let last = src.len() as f32 - 1.0;
-    let coordinate = coordinate.clamp(0.0, last);
-    let lower = coordinate.floor();
-    let lower_index = lower as usize;
-    let upper_index = ((lower + 1.0).min(last)) as usize;
-    let low = src[lower_index];
-    low + (coordinate - lower) * (src[upper_index] - low)
+    BilinearAddress::resolve(coordinate, src.len()).lerp_from(src)
 }
 
 /// The mean of the source over the half-open interval `[low, high)`.

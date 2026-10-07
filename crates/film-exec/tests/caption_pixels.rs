@@ -15,6 +15,7 @@
 //! | `a_caption_visibly_changes_the_picture` | a caption reached the canvas at the coordinates it asked for |
 //! | `cjk_text_survives_libass_and_directwrite` | the shaper found glyphs, which is invisible until something is drawn |
 //! | `a_caption_lands_on_the_frames_it_should` | which frames carry text, with a window that does not start at zero |
+//! | `an_outline_colours_alpha_is_drawn_and_a_transparent_one_is_not` | the alpha inversion, where libass honours it |
 //! | `two_styles_produce_different_pixels` | the style table is honoured per caption rather than once per film |
 //! | `a_working_space_changes_how_a_caption_is_mixed` | the composite happened in the space the film declared |
 //! | `an_overlay_is_mixed_into_the_canvas_and_not_copied` | the blend, to the last bit |
@@ -628,6 +629,110 @@ fn a_working_space_changes_how_a_caption_is_mixed() {
          not testing the choice",
         linear.rgb[0],
         gamma.rgb[0]
+    );
+}
+
+// ------------------------------------------------------ styles, at the pixels
+
+/// The alpha inversion, at the pixels.
+///
+/// The one colour whose alpha byte libass actually honours on this machine is the
+/// **outline**: measured here, an `&HFF000000` outline draws nothing at all (0
+/// lit pixels) where an `&H00…` outline draws the glyph *and* its ring (974).
+/// So this is the pixel test for regression 3 — inverting `255 - a` swaps which
+/// of the two captions carries the outline, and the ink ordering flips with it.
+///
+/// It is worth saying why the *primary* colour cannot carry this instead. It was
+/// measured: an `&H00`, an `&H7F` and an `&HFF` primary all render at full
+/// opacity — 1255, 1255 and 1180 lit pixels — so a wrong alpha byte on
+/// `PrimaryColour` changes nothing a pixel test could see. The document-level
+/// tests in `tests/captions.rs` are what pin that half, and they are right to.
+#[test]
+fn an_outline_colours_alpha_is_drawn_and_a_transparent_one_is_not() {
+    let Some(_) = require_ffmpeg() else {
+        return;
+    };
+    let ink = |name: &str, outline: &str| -> usize {
+        // A *small* caption, so the outline ring is a large fraction of the ink:
+        // at 21px with a 3px outline the ring is most of what is drawn, which is
+        // what makes the ratio below a measurement of the outline rather than of
+        // the glyph fill. At the 96px the other tests use, the fill dominates and
+        // the same regression shows up as 8827 against 6001.
+        let style = CaptionStyle {
+            font_size: Some(64),
+            color: Some("#ffffff".into()),
+            outline: Some(outline.into()),
+            outline_width: Some(3.0),
+            ..Default::default()
+        };
+        let f = fixture(name, 2, &[cue(0, 2, "HELLO", Some(style))]);
+        let bare = render(&f.without, &f.root, Working::Linear, Frame(0)..Frame(2));
+        let with = render(&f.with, &f.root, Working::Linear, Frame(0)..Frame(2));
+        first_changed(&bare, &with).pixels
+    };
+    // `#000000` is opaque black and `#00000000` is the same black with no alpha,
+    // i.e. fully transparent. Only the ASS alpha byte differs between them.
+    let drawn = ink("outline-drawn", "#000000");
+    let invisible = ink("outline-clear", "#00000000");
+
+    assert!(
+        drawn > invisible * 2,
+        "an opaque outline draws a ring around every glyph and a transparent one \
+         does not: {drawn} lit pixels against {invisible}"
+    );
+}
+
+#[test]
+fn two_styles_produce_different_pixels() {
+    // The regression that started all of this: two styles in the table and every
+    // caption wearing the last one. The document said two rows; this asks what
+    // came out.
+    //
+    // The red box is also the sharpest assertion in the file, because it needs
+    // three separate rules to hold at once: `BorderStyle 3` (under 1 there is no
+    // box at all), the inverted alpha (under it the box is fully transparent),
+    // and BGR channel order (under it the box is blue). Each of those failures
+    // leaves the caption present, correctly shaped, and the wrong colour — which
+    // is why a test that only counted pixels would pass on all three.
+    let Some(_) = require_ffmpeg() else {
+        return;
+    };
+    let boxed = CaptionStyle {
+        font_size: Some(BIG),
+        color: Some("#ffffff".into()),
+        outline: Some("#000000".into()),
+        outline_width: Some(2.0),
+        back_color: Some("#ff0000ff".into()),
+        ..Default::default()
+    };
+    let measure = |name: &str, style: Option<CaptionStyle>| -> Changed {
+        let f = fixture(name, 2, &[cue(0, 2, "BOXED", style)]);
+        let bare = render(&f.without, &f.root, Working::Linear, Frame(0)..Frame(2));
+        let with = render(&f.with, &f.root, Working::Linear, Frame(0)..Frame(2));
+        first_changed(&bare, &with)
+    };
+    let with_box = measure("style-boxed", Some(boxed));
+    let without = measure("style-plain", Some(plain_style()));
+
+    assert!(
+        with_box.pixels > without.pixels * 2,
+        "a filled box around five glyphs should be much more than twice the glyphs \
+         alone: {} vs {}",
+        with_box.pixels,
+        without.pixels
+    );
+    assert!(
+        with_box.width() >= without.width(),
+        "the box pads the text: {with_box:?} {without:?}"
+    );
+    assert!(
+        with_box.red_dominant > 200,
+        "the box should be red: {} red-dominant pixels in {with_box:?}",
+        with_box.red_dominant
+    );
+    assert_eq!(
+        without.red_dominant, 0,
+        "a style with no back colour draws no box: {without:?}"
     );
 }
 

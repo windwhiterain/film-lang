@@ -286,10 +286,10 @@ impl Frames<'_> {
             } else {
                 for run in self.placed.runs() {
                     let start = run.offset(width);
-                    let len = run.len();
+                    let end = start + run.floats();
                     blend::paint_into(
-                        &mut canvas.rgb[start..start + len],
-                        &self.placed.rgb[start..start + len],
+                        &mut canvas.rgb[start..end],
+                        &self.placed.rgb[start..end],
                         working,
                         paint,
                     );

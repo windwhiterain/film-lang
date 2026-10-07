@@ -14,11 +14,11 @@
 
 mod support;
 
-use film_exec::Scale;
 use film_exec::geom::{Placed, Point, TransformTrack};
-use film_exec::grade::{self, Grade, Setting, kelvin_gains};
+use film_exec::grade::{self, kelvin_gains, Grade, Setting};
 use film_exec::plan::Plan;
 use film_exec::property::Property;
+use film_exec::Scale;
 use film_ir::{Curve, Film, Filter, Frame, Interp, KeyValue, Motion, Timebase, TrackKind};
 use support::{clip, film_one_asset, fps, track};
 
@@ -68,7 +68,13 @@ fn a_property_agrees_with_evaluate_at_every_frame() {
         ),
         (
             Interp::BSpline,
-            vec![k(0, 0.0), k(12, 120.0), k(24, 40.0), k(36, 170.0), k(47, 100.0)],
+            vec![
+                k(0, 0.0),
+                k(12, 120.0),
+                k(24, 40.0),
+                k(36, 170.0),
+                k(47, 100.0),
+            ],
         ),
     ] {
         let source = curve(interp, keys);
@@ -91,7 +97,11 @@ fn outside_the_key_range_a_curve_holds_its_end_value() {
     let linear = curve(Interp::Linear, vec![k(10, 5.0), k(20, 15.0)]);
     let mut property = Property::from_curve(linear);
     for f in [-1000i64, 9, 10] {
-        assert_eq!(property.at(Frame(f)), 5.0, "the first key holds to the left");
+        assert_eq!(
+            property.at(Frame(f)),
+            5.0,
+            "the first key holds to the left"
+        );
     }
     for f in [20, 21, 1000] {
         assert_eq!(property.at(Frame(f)), 15.0, "and the last to the right");
@@ -141,7 +151,11 @@ fn a_rewind_makes_a_backwards_frame_correct_again() {
     );
     // Every earlier frame is right again, not just this one.
     for f in -3..=20i64 {
-        assert_eq!(property.at(Frame(f)), source.evaluate(Frame(f)), "frame {f}");
+        assert_eq!(
+            property.at(Frame(f)),
+            source.evaluate(Frame(f)),
+            "frame {f}"
+        );
     }
 }
 
@@ -157,7 +171,10 @@ fn a_constant_curve_is_resolved_once_and_is_not_animated() {
         assert!(property.is_constant(), "{interp:?} over equal values folds");
         assert!(!property.is_animated());
         assert_eq!(property.constant_value(), Some(3.0));
-        assert!(property.curve().is_none(), "and the curve is gone from the plan");
+        assert!(
+            property.curve().is_none(),
+            "and the curve is gone from the plan"
+        );
     }
     // A one-key curve is a constant under every mode, including a spline:
     // `Curve::evaluate` answers it from that key before the mode is consulted.
@@ -176,7 +193,10 @@ fn a_constant_curve_is_resolved_once_and_is_not_animated() {
 /// evaluated, which is also the one place SPEC §6's `O(1)` does not hold.
 #[test]
 fn a_spline_over_equal_values_still_agrees_with_evaluate() {
-    let source = curve(Interp::BSpline, vec![k(0, 3.0), k(8, 3.0), k(16, 3.0), k(24, 3.0)]);
+    let source = curve(
+        Interp::BSpline,
+        vec![k(0, 3.0), k(8, 3.0), k(16, 3.0), k(24, 3.0)],
+    );
     let property = Property::from_curve(source.clone());
     assert!(
         property.is_animated(),
@@ -281,8 +301,14 @@ fn a_clip_with_an_animation_declares_the_same_length_as_one_without() {
             Interp::Linear,
             vec![k(0, 0.0), k(6, 30.0), k(12, 0.0), k(18, 30.0), k(24, 0.0)],
         )),
-        scale: Some(curve(Interp::BSpline, vec![k(0, 1.0), k(12, 1.2), k(24, 1.5)])),
-        rotate: Some(curve(Interp::Discrete, vec![k(0, 0.0), k(12, 5.0), k(24, 0.0)])),
+        scale: Some(curve(
+            Interp::BSpline,
+            vec![k(0, 1.0), k(12, 1.2), k(24, 1.5)],
+        )),
+        rotate: Some(curve(
+            Interp::Discrete,
+            vec![k(0, 0.0), k(12, 5.0), k(24, 0.0)],
+        )),
         ..Motion::default()
     }));
     animated.filters.push(Filter::ColorAdjust {
@@ -404,14 +430,35 @@ fn an_animated_pan_moves_the_picture_at_every_frame() {
 /// checksum: `0.5 + 1.0 * (v - 0.5)` is not `v` for every `f32`, and a document
 /// that writes a contrast of `1.0` has to produce the same bytes as one that
 /// writes no grade at all.
+///
+/// The value `0.1` is in the fixture for a measured reason and is the whole
+/// reason this test is worth having: `0.1 - 0.5` rounds to `-0.4` and `0.5 +
+/// -0.4` rounds to `0.099999994`, one unit in the last place away from `0.1`. So
+/// the contrast's neutral guard is not tidiness — removing it is a mutation this
+/// test catches on this value, where a fixture of powers of two would not.
 #[test]
 fn a_neutral_grade_changes_nothing_bit_for_bit() {
     let mut values: Vec<f32> = ramp(8, 2);
+    // The measured witness, as a literal rather than read back from the code.
+    assert_eq!(
+        0.5f32 + 1.0f32 * (0.1f32 - 0.5f32),
+        0.099_999_994,
+        "the pivot form is not the identity on 0.1, which is why it is guarded"
+    );
+    for value in [0.1f32, 0.2, 0.05, 0.7, 0.0, 1.0, 0.25, 0.333] {
+        values.push(value);
+        values.push(value);
+        values.push(value);
+    }
     let before = values.clone();
     assert!(Setting::default().is_neutral());
     Setting::default().apply(&mut values);
     for (index, (got, want)) in values.iter().zip(before.iter()).enumerate() {
-        assert_eq!(got.to_bits(), want.to_bits(), "sample {index}");
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "sample {index}: {got} is not {want}"
+        );
     }
     assert!(Grade::default().is_identity());
     let mut track = Grade::default();
@@ -473,7 +520,13 @@ fn exposure_means_something_else_in_gamma_space() {
 /// than the count itself.
 #[test]
 fn a_stop_is_a_factor_of_two() {
-    for (stops, factor) in [(0.0f32, 1.0f32), (1.0, 2.0), (2.0, 4.0), (-1.0, 0.5), (3.0, 8.0)] {
+    for (stops, factor) in [
+        (0.0f32, 1.0f32),
+        (1.0, 2.0),
+        (2.0, 4.0),
+        (-1.0, 0.5),
+        (3.0, 8.0),
+    ] {
         let mut values = [0.25f32, 0.25, 0.25];
         Setting {
             exposure: stops,
@@ -562,7 +615,11 @@ fn the_reference_temperature_is_neutral() {
     // is bit-exactly the input, as `a_neutral_grade_changes_nothing_bit_for_bit`
     // asserts, rather than the input times `1.0000001`.
     assert!(Setting::default().is_neutral());
-    assert_ne!(Setting::default().temperature, 0.0, "the neutral is 6500, not zero");
+    assert_ne!(
+        Setting::default().temperature,
+        0.0,
+        "the neutral is 6500, not zero"
+    );
 }
 
 /// The daylight locus is one curve with two published branches, and they agree
@@ -695,11 +752,10 @@ fn a_grade_skips_the_pixels_the_layer_does_not_cover() {
 /// A grade animates, and it animates the picture rather than only the number.
 #[test]
 fn an_animated_exposure_animates_the_picture() {
-    let mut grade = Grade::default();
-    grade.exposure = Property::from_curve(curve(
-        Interp::Linear,
-        vec![k(0, 0.0), k(10, 1.0)],
-    ));
+    let mut grade = Grade {
+        exposure: Property::from_curve(curve(Interp::Linear, vec![k(0, 0.0), k(10, 1.0)])),
+        ..Grade::default()
+    };
     let picture = [0.25f32, 0.25, 0.25];
     for (frame, want) in [(0i64, 0.25f32), (5, 0.353_553_4), (10, 0.5)] {
         let setting = grade.at(Frame(frame));
@@ -797,7 +853,10 @@ fn a_plan_round_trips_through_json_with_its_geometry() {
     let mut clip = clip("c1", "a", 0, 24, 0);
     clip.filters.push(Filter::Motion(Motion {
         x: Some(curve(Interp::Linear, vec![k(0, 0.0), k(24, 48.0)])),
-        scale: Some(curve(Interp::BSpline, vec![k(0, 1.0), k(12, 1.2), k(24, 1.5)])),
+        scale: Some(curve(
+            Interp::BSpline,
+            vec![k(0, 1.0), k(12, 1.2), k(24, 1.5)],
+        )),
         ..Motion::default()
     }));
     let rate = fps("24");

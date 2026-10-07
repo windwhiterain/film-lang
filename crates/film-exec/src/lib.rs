@@ -160,7 +160,9 @@ pub enum ExecError {
     )]
     TimelineOverflow { clip: String, at: i64, len: i64 },
 
-    #[error("exact time arithmetic overflowed while computing {what} at local frame {layer_local}")]
+    #[error(
+        "exact time arithmetic overflowed while computing {what} at local frame {layer_local}"
+    )]
     ArithmeticOverflow {
         what: &'static str,
         layer_local: i64,
@@ -326,7 +328,11 @@ impl std::fmt::Display for Scale {
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
-    if b == 0 { a } else { gcd(b, a % b) }
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
 }
 
 /// What an output of this render looks like: a size and a working space.

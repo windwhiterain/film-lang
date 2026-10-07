@@ -29,11 +29,11 @@ use film_render::colour::{ChromaSiting, Range as CodeRange, WorkingSpace, YuvMat
 use film_render::numeric;
 use serde::{Deserialize, Serialize};
 
-use crate::ExecError;
 use crate::blend::{BlendMode, Join, JoinKind};
 use crate::geom::TransformTrack;
 use crate::grade::Grade;
 use crate::ledger::{LayerTiming, SPEED_DEN};
+use crate::ExecError;
 
 /// Where a clip's picture lands on the canvas, in canvas pixels.
 ///

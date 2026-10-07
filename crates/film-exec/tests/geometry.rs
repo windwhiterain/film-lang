@@ -12,10 +12,10 @@
 //! a fixture that decodes a video would add a subprocess and a codec to a test
 //! whose subject is arithmetic.
 
-use film_exec::Scale;
 use film_exec::geom::{
-    Pivot, Placed, Point, ScaleFactor, Transform, canvas_rect, centred_offset, intersect,
+    canvas_rect, centred_offset, intersect, Pivot, Placed, Point, ScaleFactor, Transform,
 };
+use film_exec::Scale;
 use film_render::numeric::Finish;
 
 // ===========================================================================
@@ -65,6 +65,13 @@ fn bars(width: u32, height: u32) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Whether the layer covers a pixel, named by its coordinates rather than by a
+/// flattened index: `covered[1 * 8 + 4]` says "row one, column four" twice and
+/// reads as arithmetic the second time.
+fn covers(placed: &Placed, width: u32, x: u32, y: u32) -> bool {
+    placed.covered[(y as usize * width as usize) + x as usize]
 }
 
 /// The leftmost column of each bar in a row: the first pixel above the midpoint
@@ -127,7 +134,10 @@ fn a_pan_lands_the_picture_where_it_was_asked_to() {
     let drawn = transform.draw(&mut placed, &picture, (8, 2));
 
     assert_eq!(drawn.covered, 12, "six columns of two, not eight");
-    assert!(!placed.covered[0] && !placed.covered[1], "nothing behind them");
+    assert!(
+        !covers(&placed, 8, 0, 0) && !covers(&placed, 8, 1, 0),
+        "nothing behind them"
+    );
     for y in 0..2u32 {
         for x in 2..8u32 {
             assert_eq!(
@@ -141,8 +151,7 @@ fn a_pan_lands_the_picture_where_it_was_asked_to() {
     // And the picture is not where it was, which is the assertion the defect
     // would have failed.
     assert_ne!(
-        placed.rgb,
-        picture,
+        placed.rgb, picture,
         "a pan of two pixels must not return the input"
     );
 }
@@ -160,7 +169,7 @@ fn a_pan_to_the_left_holds_the_right_edge() {
     let drawn = transform.draw(&mut placed, &picture, (8, 2));
 
     assert_eq!(drawn.covered, 12, "the other end is the one that is empty");
-    assert!(!placed.covered[14] && !placed.covered[15]);
+    assert!(!covers(&placed, 8, 6, 1) && !covers(&placed, 8, 7, 1));
     for y in 0..2u32 {
         for x in 0..6u32 {
             assert_eq!(
@@ -170,7 +179,11 @@ fn a_pan_to_the_left_holds_the_right_edge() {
                 x + 2
             );
         }
-        assert_eq!(red(&placed.rgb, 8, 5, y), 7.0 / 8.0, "the last source column");
+        assert_eq!(
+            red(&placed.rgb, 8, 5, y),
+            7.0 / 8.0,
+            "the last source column"
+        );
     }
 }
 
@@ -212,7 +225,10 @@ fn a_vertical_pan_moves_down_the_picture() {
     let drawn = transform.draw(&mut placed, &picture, (8, 2));
 
     assert_eq!(drawn.covered, 8, "one row of eight");
-    assert!(!placed.covered[0], "the top row has nothing behind it");
+    assert!(
+        !covers(&placed, 8, 0, 0),
+        "the top row has nothing behind it"
+    );
     // The whole surviving row is the input's first row, bit for bit.
     for x in 0..8usize {
         for channel in 0..3 {
@@ -286,7 +302,15 @@ fn a_pull_back_centres_instead_of_magnifying() {
     let drawn = transform.draw(&mut placed, &picture, (400, 200));
 
     assert_eq!(drawn.finish, Finish::Pad);
-    assert_eq!(drawn.bbox, film_exec::plan::Rect { x: 100, y: 50, w: 200, h: 100 });
+    assert_eq!(
+        drawn.bbox,
+        film_exec::plan::Rect {
+            x: 100,
+            y: 50,
+            w: 200,
+            h: 100
+        }
+    );
     assert_eq!(drawn.covered, 200 * 100, "exactly the smaller picture");
     let after = bar_edges(&placed.rgb, 400, 100);
     assert_eq!(after[1] - after[0], 80, "half the spacing, not more of it");
@@ -305,7 +329,10 @@ fn the_scale_direction_is_the_one_that_was_asked_for() {
     let magnified = bar_edges(&placed.rgb, 400, 100);
 
     let mut transform = Transform::identity((400, 200));
-    transform.scale = ScaleFactor { x: 1.0 / 1.25, y: 1.0 / 1.25 };
+    transform.scale = ScaleFactor {
+        x: 1.0 / 1.25,
+        y: 1.0 / 1.25,
+    };
     let mut placed = Placed::new((400, 200));
     transform.draw(&mut placed, &picture, (400, 200));
     let shrunk = bar_edges(&placed.rgb, 400, 100);
@@ -345,7 +372,10 @@ fn a_crop_window_is_the_first_thing_that_happens() {
     assert_eq!(drawn.finish, Finish::Crop, "200 * 2 is the canvas exactly");
     let after = bar_edges(&placed.rgb, 400, 50);
     assert_eq!(after.len(), 1, "only one bar is inside the window");
-    assert_eq!(after[0], 60, "doubled about the window's centre, not 80 * 2");
+    assert_eq!(
+        after[0], 60,
+        "doubled about the window's centre, not 80 * 2"
+    );
 }
 
 // ===========================================================================
@@ -407,7 +437,7 @@ fn a_rotations_vacated_corner_is_left_uncovered() {
         drawn.covered
     );
     assert!(
-        !placed.covered[7 * 8 + 0],
+        !covers(&placed, 8, 0, 7),
         "the bottom-left corner of the box is vacated"
     );
     // The picture's own centre, which is the pivot, and is therefore where the
@@ -415,7 +445,7 @@ fn a_rotations_vacated_corner_is_left_uncovered() {
     // pre-image `(4.18, 1.68)` has a footprint spanning `1.00 .. 2.37` vertically
     // inside a picture that ends at `y = 2`.
     assert!(
-        placed.covered[1 * 8 + 4],
+        covers(&placed, 8, 4, 1),
         "the picture's centre, which is the pivot, is not there"
     );
 }
@@ -436,7 +466,7 @@ fn a_rotation_composites_over_what_is_beneath_it() {
     let mut canvas = vec![0.75f32; 8 * 8 * 3];
     for run in placed.runs() {
         let start = run.offset(8);
-        let len = run.len();
+        let len = run.floats();
         film_exec::blend::paint_into(
             &mut canvas[start..start + len],
             &placed.rgb[start..start + len],
@@ -445,11 +475,11 @@ fn a_rotation_composites_over_what_is_beneath_it() {
         );
     }
     assert_eq!(
-        canvas[(7 * 8 + 0) * 3],
+        canvas[(7 * 8) * 3],
         0.75,
         "the vacated corner still shows the layer below"
     );
-    assert_ne!(canvas[3 * 8 * 3 + 0], 0.75, "and the picture is not a no-op");
+    assert_ne!(canvas[3 * 8 * 3], 0.75, "and the picture is not a no-op");
 }
 
 /// The rotation's direction and its pivot, from a single corner pixel.
@@ -474,7 +504,7 @@ fn a_rotation_turns_counter_clockwise_about_the_pivot() {
 
     let lit: Vec<(u32, u32)> = (0..4u32)
         .flat_map(|y| (0..4u32).map(move |x| (x, y)))
-        .filter(|(x, y)| placed.covered[(y * 4 + x) as usize] && red(&placed.rgb, 4, *x, *y) > 0.5)
+        .filter(|(x, y)| covers(&placed, 4, *x, *y) && red(&placed.rgb, 4, *x, *y) > 0.5)
         .collect();
     assert_eq!(lit, vec![(1, 2)], "one lit pixel, bottom-left of the box");
 }
@@ -501,7 +531,7 @@ fn a_rotation_turns_counter_clockwise_about_the_pivot() {
 fn the_composition_order_is_crop_then_rotate() {
     let mut picture = vec![0.0f32; 4 * 2 * 3];
     picture[0] = 1.0; // source (0, 0)
-    picture[(1 * 4 + 3) * 3] = 1.0; // source (3, 1)
+    picture[4 * 3] = 1.0; // source (3, 1)
 
     let mut transform = Transform::identity((4, 2));
     // The pivot is declared, so declaring a window does not move it. The
@@ -515,7 +545,11 @@ fn the_composition_order_is_crop_then_rotate() {
     };
     transform.pivot = film_exec::geom::centre_of(transform.window);
     transform.rotate = 90.0;
-    assert_eq!(transform.pivot, Pivot { x: 1.0, y: 1.0 }, "the window's centre");
+    assert_eq!(
+        transform.pivot,
+        Pivot { x: 1.0, y: 1.0 },
+        "the window's centre"
+    );
 
     let mut placed = Placed::new((2, 2));
     let drawn = transform.draw(&mut placed, &picture, (4, 2));
@@ -606,8 +640,15 @@ fn the_edge_clamps_rather_than_wrapping() {
     right.pan = Point { x: 2.5, y: 0.0 };
     let mut placed = Placed::new((8, 2));
     right.draw(&mut placed, &picture, (8, 2));
-    assert!(placed.covered[2], "the straddling column is still covered");
-    assert_eq!(red(&placed.rgb, 8, 2, 0), 0.0, "clamped to the first column");
+    assert!(
+        covers(&placed, 8, 2, 0),
+        "the straddling column is still covered"
+    );
+    assert_eq!(
+        red(&placed.rgb, 8, 2, 0),
+        0.0,
+        "clamped to the first column"
+    );
     assert_ne!(
         red(&placed.rgb, 8, 2, 0),
         red(&picture, 8, 7, 0),
@@ -618,23 +659,25 @@ fn the_edge_clamps_rather_than_wrapping() {
     left.pan = Point { x: -2.5, y: 0.0 };
     let mut placed = Placed::new((8, 2));
     left.draw(&mut placed, &picture, (8, 2));
-    assert!(placed.covered[5], "and so is the mirror of it");
-    assert_eq!(red(&placed.rgb, 8, 5, 0), 7.0 / 8.0, "held at the last column");
+    assert!(covers(&placed, 8, 5, 0), "and so is the mirror of it");
+    assert_eq!(
+        red(&placed.rgb, 8, 5, 0),
+        7.0 / 8.0,
+        "held at the last column"
+    );
     assert_ne!(red(&placed.rgb, 8, 5, 0), 0.0, "not wrapped to the first");
 
     // No transform anywhere in this file may leave a `NaN` behind: a single
     // `NaN` pixel is the one thing no quality gate can see, because every
     // comparison against it is false.
-    for (name, picture) in [("pan", picture)] {
-        let mut transform = Transform::identity((8, 2));
-        transform.pan = Point { x: 3.25, y: 1.75 };
-        let mut placed = Placed::new((8, 2));
-        transform.draw(&mut placed, &picture, (8, 2));
-        assert!(
-            placed.rgb.iter().all(|v| v.is_finite()),
-            "{name} produced a value that is not a colour"
-        );
-    }
+    let mut transform = Transform::identity((8, 2));
+    transform.pan = Point { x: 3.25, y: 1.75 };
+    let mut placed = Placed::new((8, 2));
+    transform.draw(&mut placed, &picture, (8, 2));
+    assert!(
+        placed.rgb.iter().all(|v| v.is_finite()),
+        "a pan of 3.25 by 1.75 produced a value that is not a colour"
+    );
 }
 
 /// **The kernel is chosen from the ratio, and the two kernels disagree at the
@@ -662,7 +705,11 @@ fn a_minifying_edge_delegates_to_the_area_kernel() {
     let mut placed = Placed::new((4, 2));
     let drawn = transform.draw(&mut placed, &picture, (4, 2));
     assert_eq!(drawn.finish, Finish::Pad);
-    assert_eq!(red(&placed.rgb, 4, 2, 0), 0.0625 / 1.5, "the clamped average");
+    assert_eq!(
+        red(&placed.rgb, 4, 2, 0),
+        0.0625 / 1.5,
+        "the clamped average"
+    );
     assert_ne!(red(&placed.rgb, 4, 2, 0), 0.0625, "not a bilinear lerp");
     assert_ne!(red(&placed.rgb, 4, 2, 0), 0.0, "not a held edge");
 }
@@ -702,15 +749,43 @@ fn a_window_outside_the_picture_draws_nothing() {
         .place((8, 2), (8, 2))
         .expect("two columns of the picture are inside it")
         .source;
-    assert_eq!(clipped, film_exec::plan::Rect { x: 0, y: 0, w: 2, h: 2 });
+    assert_eq!(
+        clipped,
+        film_exec::plan::Rect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 2
+        }
+    );
 }
 
 #[test]
 fn two_rectangles_that_do_not_meet_share_nothing() {
-    let a = film_exec::plan::Rect { x: 0, y: 0, w: 4, h: 4 };
-    let b = film_exec::plan::Rect { x: 8, y: 0, w: 4, h: 4 };
-    let touching = film_exec::plan::Rect { x: 4, y: 0, w: 4, h: 4 };
-    let overlapping = film_exec::plan::Rect { x: 2, y: 0, w: 4, h: 4 };
+    let a = film_exec::plan::Rect {
+        x: 0,
+        y: 0,
+        w: 4,
+        h: 4,
+    };
+    let b = film_exec::plan::Rect {
+        x: 8,
+        y: 0,
+        w: 4,
+        h: 4,
+    };
+    let touching = film_exec::plan::Rect {
+        x: 4,
+        y: 0,
+        w: 4,
+        h: 4,
+    };
+    let overlapping = film_exec::plan::Rect {
+        x: 2,
+        y: 0,
+        w: 4,
+        h: 4,
+    };
     assert!(intersect(a, b).is_none());
     assert!(intersect(a, a).is_some());
     assert!(
@@ -719,7 +794,12 @@ fn two_rectangles_that_do_not_meet_share_nothing() {
     );
     assert_eq!(
         intersect(a, overlapping),
-        Some(film_exec::plan::Rect { x: 2, y: 0, w: 2, h: 4 })
+        Some(film_exec::plan::Rect {
+            x: 2,
+            y: 0,
+            w: 2,
+            h: 4
+        })
     );
 }
 
@@ -732,8 +812,20 @@ fn centring_an_odd_difference_breaks_the_tie_the_same_way_both_ways() {
     assert_eq!(centred_offset(400, 500), -50, "larger: the odd pixel right");
     assert_eq!(centred_offset(500, 400), 50);
     assert_eq!(centred_offset(401, 400), 0);
-    assert_eq!(centred_offset(400, 401), 0, "the extra pixel is right and down");
-    assert_eq!(canvas_rect((8, 2)), film_exec::plan::Rect { x: 0, y: 0, w: 8, h: 2 });
+    assert_eq!(
+        centred_offset(400, 401),
+        0,
+        "the extra pixel is right and down"
+    );
+    assert_eq!(
+        canvas_rect((8, 2)),
+        film_exec::plan::Rect {
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 2
+        }
+    );
 }
 
 // ===========================================================================
@@ -757,7 +849,11 @@ fn a_pan_in_output_pixels_scales_with_the_view() {
     assert_eq!(full.pan.x, 8.0);
 
     let quarter = track.at(film_ir::Frame(0), (100, 50), Scale::new(1, 4).unwrap());
-    assert_eq!(quarter.pan.x, 8.0 * 0.25, "a quarter of the picture's width");
+    assert_eq!(
+        quarter.pan.x,
+        8.0 * 0.25,
+        "a quarter of the picture's width"
+    );
 }
 
 /// And the picture really does land in the same place relative to its own size,

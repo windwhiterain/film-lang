@@ -102,13 +102,13 @@
 //!   opinion about what a layer weighs.
 
 use film_ir::{Curve, Frame, Timebase};
-use film_render::colour::{Kernel, area_sample, bilinear_sample, kernel_for};
+use film_render::colour::{area_sample, bilinear_sample, kernel_for, Kernel};
 use film_render::numeric::{self, Finish};
 use serde::{Deserialize, Serialize};
 
-use crate::Scale as ViewScale;
 use crate::plan::Rect;
 use crate::property::Property;
+use crate::Scale as ViewScale;
 
 /// A point in pixel coordinates. Point, not sample: pixel *i* covers
 /// `[i, i + 1)` and its centre is `i + 0.5`.
@@ -295,7 +295,8 @@ impl Transform {
         // decide a dimension.
         let scaled_width = source.w as f32 * scale.x;
         let scaled_height = source.h as f32 * scale.y;
-        let bbox_width = numeric::even_pixel((abs_cos * scaled_width + abs_sin * scaled_height) as f64);
+        let bbox_width =
+            numeric::even_pixel((abs_cos * scaled_width + abs_sin * scaled_height) as f64);
         let bbox_height =
             numeric::even_pixel((abs_sin * scaled_width + abs_cos * scaled_height) as f64);
 
@@ -360,6 +361,7 @@ impl Transform {
             };
         };
         into.split_into_planes(layer, picture);
+        let sampler = Sampler::new(&placement);
         let mut covered = 0u64;
 
         // The region can hang off the canvas, so the bounds are computed in `i64`
@@ -385,16 +387,7 @@ impl Transform {
                 let (ix, iy) = (sx - 0.5, sy - 0.5);
                 let pixel = (into.width as usize * y as usize + x as usize) * 3;
                 for channel in 0..3 {
-                    into.rgb[pixel + channel] = sample(
-                        &into.planes[channel],
-                        picture,
-                        ix,
-                        iy,
-                        half_x,
-                        half_y,
-                        placement.kernel_x,
-                        placement.kernel_y,
-                    );
+                    into.rgb[pixel + channel] = sampler.sample(&into.planes[channel], ix, iy);
                 }
                 into.covered[into.width as usize * y as usize + x as usize] = true;
                 covered += 1;
@@ -591,9 +584,7 @@ impl Placed {
 
     /// Forget every cover, leaving the samples for the next draw to overwrite.
     fn clear(&mut self) {
-        for covered in &mut self.covered {
-            *covered = false;
-        }
+        self.covered.fill(false);
     }
 
     /// The canvas size this buffer was prepared for.
@@ -624,7 +615,7 @@ impl Placed {
         Some(Run {
             y,
             x: first,
-            len: last - first + 1,
+            pixels: last - first + 1,
         })
     }
 
@@ -639,7 +630,8 @@ impl Placed {
 pub struct Run {
     pub y: u32,
     pub x: u32,
-    pub len: u32,
+    /// How many pixels, counting `x` as the first.
+    pub pixels: u32,
 }
 
 impl Run {
@@ -648,9 +640,13 @@ impl Run {
         ((self.y as usize * width as usize) + self.x as usize) * 3
     }
 
-    /// How many `f32` the run covers.
-    pub fn len(&self) -> usize {
-        self.len as usize * 3
+    /// How many `f32` the run covers: three per pixel.
+    ///
+    /// A run is never empty — it is the first and last covered column of a row
+    /// that has one — so there is no length-zero case to ask about, which is why
+    /// this is not a bare `len` with an `is_empty` beside it.
+    pub fn floats(&self) -> usize {
+        self.pixels as usize * 3
     }
 }
 
@@ -1058,54 +1054,68 @@ fn trig(degrees: f32) -> (f32, f32) {
 ///   overlap, which is the same separable composition `resample_plane` performs,
 ///   and divides by the total overlap — so a footprint hanging over the edge
 ///   averages what exists, again rather than re-deciding an edge policy.
-fn sample(
-    plane: &[f32],
-    picture: (u32, u32),
-    ix: f32,
-    iy: f32,
+#[derive(Debug, Clone, Copy)]
+struct Sampler {
+    size: (u32, u32),
     half_x: f32,
     half_y: f32,
     kernel_x: Kernel,
     kernel_y: Kernel,
-) -> f32 {
-    let (width, height) = (picture.0 as usize, picture.1 as usize);
-    if width == 0 || height == 0 {
-        return 0.0;
-    }
-    let row = |y: usize| &plane[y * width..(y + 1) * width];
-    let across = |slice: &[f32]| match kernel_x {
-        Kernel::Bilinear => bilinear_sample(slice, ix),
-        Kernel::Area => area_sample(slice, ix - half_x, ix + half_x),
-    };
+}
 
-    if kernel_y == Kernel::Bilinear {
-        let floor = iy.floor();
-        let fraction = iy - floor;
-        let low = floor.clamp(0.0, height as f32 - 1.0) as usize;
-        let high = (floor + 1.0).clamp(0.0, height as f32 - 1.0) as usize;
-        let low_sample = across(row(low));
-        return low_sample + (across(row(high)) - low_sample) * fraction;
-    }
-
-    let low = (iy - half_y).max(0.0);
-    let high = (iy + half_y).min(height as f32);
-    if high <= low {
-        return 0.0;
-    }
-    let first = low.floor() as usize;
-    let last = (high.ceil() as usize).min(height);
-    let mut weighted = 0.0f32;
-    let mut weight = 0.0f32;
-    for y in first..last {
-        let overlap = ((y as f32 + 1.0).min(high) - (y as f32).max(low)).max(0.0);
-        if overlap == 0.0 {
-            continue;
+impl Sampler {
+    /// Build a sampler for a placement's footprint and kernel choice.
+    fn new(placement: &Placement) -> Sampler {
+        let (half_x, half_y) = placement.footprint();
+        Sampler {
+            size: (placement.source.w, placement.source.h),
+            half_x,
+            half_y,
+            kernel_x: placement.kernel_x,
+            kernel_y: placement.kernel_y,
         }
-        weighted += overlap * across(row(y));
-        weight += overlap;
     }
-    if weight == 0.0 {
-        return 0.0;
+
+    fn sample(&self, plane: &[f32], ix: f32, iy: f32) -> f32 {
+        let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+        if width == 0 || height == 0 {
+            return 0.0;
+        }
+        let row = |y: usize| &plane[y * width..(y + 1) * width];
+        let across = |slice: &[f32]| match self.kernel_x {
+            Kernel::Bilinear => bilinear_sample(slice, ix),
+            Kernel::Area => area_sample(slice, ix - self.half_x, ix + self.half_x),
+        };
+
+        if self.kernel_y == Kernel::Bilinear {
+            let floor = iy.floor();
+            let fraction = iy - floor;
+            let low = floor.clamp(0.0, height as f32 - 1.0) as usize;
+            let high = (floor + 1.0).clamp(0.0, height as f32 - 1.0) as usize;
+            let low_sample = across(row(low));
+            return low_sample + (across(row(high)) - low_sample) * fraction;
+        }
+
+        let low = (iy - self.half_y).max(0.0);
+        let high = (iy + self.half_y).min(height as f32);
+        if high <= low {
+            return 0.0;
+        }
+        let first = low.floor() as usize;
+        let last = (high.ceil() as usize).min(height);
+        let mut weighted = 0.0f32;
+        let mut weight = 0.0f32;
+        for y in first..last {
+            let overlap = ((y as f32 + 1.0).min(high) - (y as f32).max(low)).max(0.0);
+            if overlap == 0.0 {
+                continue;
+            }
+            weighted += overlap * across(row(y));
+            weight += overlap;
+        }
+        if weight == 0.0 {
+            return 0.0;
+        }
+        weighted / weight
     }
-    weighted / weight
 }

@@ -214,20 +214,31 @@ fn a_clip_filter_is_resolved_into_the_plan_rather_than_dropped() {
     let plan = Plan::compile(&film).expect("a filter this phase implements");
     let layer = &plan.layers[0];
 
-    let transform = layer.geometry.clone().at(Frame(0), (64, 64), film_exec::Scale::FULL);
+    let transform = layer
+        .geometry
+        .clone()
+        .at(Frame(0), (64, 64), film_exec::Scale::FULL);
     assert_eq!(transform.rotate, 90.0, "the rotation reached the transform");
     assert!(
-        layer.geometry.is_animated() == false,
+        !layer.geometry.is_animated(),
         "a static filter is a constant track, not a moving one"
     );
     let setting = layer.grade.clone().at(Frame(0));
-    assert!((setting.brightness - 0.25).abs() < 1e-6, "and the grade reached it");
-    assert_eq!(setting.contrast, 1.0, "an unset parameter is its neutral value");
+    assert!(
+        (setting.brightness - 0.25).abs() < 1e-6,
+        "and the grade reached it"
+    );
+    assert_eq!(
+        setting.contrast, 1.0,
+        "an unset parameter is its neutral value"
+    );
 
     // The refusal is still there for what is genuinely not implemented, and it
     // names the filter rather than the category.
     let mut audio = clip("c2", "a", 24, 48, 24);
-    audio.filters.push(film_ir::Filter::Volume { gain_db: -6.0 });
+    audio
+        .filters
+        .push(film_ir::Filter::Volume { gain_db: -6.0 });
     let film = film_one_asset(
         "audio-filter",
         fps24(),

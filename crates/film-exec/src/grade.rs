@@ -348,12 +348,13 @@ impl Setting {
 /// 0.7152, 0.0722` out again would be a second table of the same numbers, free to
 /// drift from the first.
 pub fn luma_of(r: &f32, g: &f32, b: &f32) -> f32 {
-    YuvMatrix::Bt709.rgb_to_yuv(Rgb {
-        r: *r,
-        g: *g,
-        b: *b,
-    })
-    .y
+    YuvMatrix::Bt709
+        .rgb_to_yuv(Rgb {
+            r: *r,
+            g: *g,
+            b: *b,
+        })
+        .y
 }
 
 /// CIE XYZ to linear RGB, BT.709 / sRGB primaries, D65 white.

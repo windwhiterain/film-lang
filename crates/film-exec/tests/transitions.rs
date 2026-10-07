@@ -38,7 +38,7 @@ mod support;
 
 use std::path::{Path, PathBuf};
 
-use film_exec::blend::{self, BlendMode, Join, JoinKind, Paint, Role};
+use film_exec::blend::{self, BlendMode, Join, JoinKind, Paint, Role, Separable};
 use film_exec::colour::quantize_code;
 use film_exec::plan::Working;
 use film_exec::{EncodeSpec, ExecError, FrameLedger, Plan, Schedule, View};
@@ -996,24 +996,12 @@ fn the_same_dissolve_renders_a_different_midpoint_in_each_working_space() {
 // ===========================================================================
 
 /// Every mode, so a mode added later cannot be skipped by a table.
+///
+/// The IR's own list, not a second one written here: a sixteenth mode is an
+/// edit to `BlendMode::ALL` and a build error at the array's length, rather than
+/// a table in this file that quietly stops covering the effect set.
 fn all_modes() -> [BlendMode; 15] {
-    [
-        BlendMode::Normal,
-        BlendMode::Multiply,
-        BlendMode::Screen,
-        BlendMode::Overlay,
-        BlendMode::Darken,
-        BlendMode::Lighten,
-        BlendMode::ColorDodge,
-        BlendMode::ColorBurn,
-        BlendMode::HardLight,
-        BlendMode::SoftLight,
-        BlendMode::Difference,
-        BlendMode::Exclusion,
-        BlendMode::Add,
-        BlendMode::Subtract,
-        BlendMode::Divide,
-    ]
+    BlendMode::ALL
 }
 
 /// A 3-channel working-space colour, so the mode can be checked through the same

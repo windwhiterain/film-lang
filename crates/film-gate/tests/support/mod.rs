@@ -23,9 +23,27 @@ pub fn work_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
 }
 
-/// A per-test scratch directory, cleared of any previous run's files.
+/// A scratch directory that belongs to exactly one caller.
+///
+/// The obvious implementation — `work_dir().join(name)`, cleared on the way in
+/// — is a **destroy-on-entry** race, and it is not a rare one. Integration tests
+/// run in parallel threads inside one binary, so four tests asking for
+/// `"loudness_master"` get the same path: the second caller deletes the
+/// directory while the first is still writing its `tone.mkv`, and the first then
+/// hands a truncated file to ffmpeg, which reports `EBML header parsing failed`
+/// and exits non-zero. It passes when the tests run one at a time and fails when
+/// they run together, which is the worst possible property for a suite: the
+/// result depends on scheduling rather than on the code.
+///
+/// So a directory is never shared and never cleared on entry. Each call gets a
+/// path unique to this process and this call, which makes the clear a no-op in
+/// practice and safe in principle: no other live caller can own it. The process
+/// id is in the name so a crashed run's directories do not collide with the
+/// next one's.
 pub fn scratch(name: &str) -> PathBuf {
-    let dir = work_dir().join(name);
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = work_dir().join(format!("{name}-{}-{unique}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch directory is creatable");
     dir

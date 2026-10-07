@@ -46,8 +46,8 @@
 //! The old renderer used ffmpeg's `atempo`, which is **only defined over
 //! `[0.5, 2.0]`** and *rejects* anything outside it rather than clamping, so a
 //! 4x clip needed two stages chained together. That staging is encoded in
-//! [`film_render::numeric::atempo_stages`] and stays where it is — other phases
-//! and the legacy path still spell tempo in ffmpeg's terms.
+//! [`crate::numeric::atempo_stages`] and stays where it is — the legacy renderer
+//! still spells tempo in ffmpeg's terms.
 //!
 //! **WSOLA needs no staging, because it has no such limit.** The analysis hop is
 //! `round(synthesis_hop * rate)`, which is defined for every positive `rate`; at

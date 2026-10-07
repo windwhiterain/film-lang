@@ -65,10 +65,10 @@
 //! means when there is something underneath to dip to.
 
 use film_ir::Frame;
-use film_render::colour::Rgb;
 use serde::{Deserialize, Serialize};
 
 use crate::ExecError;
+use crate::colour::Rgb;
 use crate::plan::{Layer, Working};
 
 /// How one layer is laid onto what is already there.

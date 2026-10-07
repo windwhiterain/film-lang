@@ -4,8 +4,10 @@
 //! the authoritative schema so `film-lang schema` is the thing a skill file
 //! points at, rather than a prose description that drifts.
 
-use crate::model::Film;
+use crate::anim::{Interp, Timebase};
+use crate::model::{Film, Filter, Transition};
 use schemars::{SchemaGenerator, r#gen::SchemaSettings, schema::RootSchema};
+use serde::Serialize;
 
 /// Draft 2020-12 schema for the whole document, with subschemas inlined.
 ///
@@ -18,9 +20,85 @@ pub fn film_schema() -> RootSchema {
     SchemaGenerator::new(settings).into_root_schema_for::<Film>()
 }
 
+/// The variant's name **as it appears on the wire**, read back out of serde.
+///
+/// Derived rather than written down, because a hand-written spelling is a
+/// second source of truth for something serde already decides: the day the two
+/// disagree, the schema tells an agent to write a document that will not
+/// deserialize. `tag` is the `#[serde(tag = ...)]` key — `op` for [`Filter`],
+/// `type` for [`Transition`].
+///
+/// Returns an empty string only if the value does not carry the tag at all,
+/// which for these two enums cannot happen.
+fn wire_name<T: Serialize>(value: &T, tag: &str) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| {
+            v.get(tag)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
+/// What each interpolation mode actually does, appended to its name.
+///
+/// Exhaustive on purpose: the list of modes is derived from [`Interp::ALL`], so
+/// a new mode with no explanation here is a **build error** rather than a mode
+/// the schema advertises without saying what it does.
+fn interp_note(mode: Interp) -> &'static str {
+    match mode {
+        Interp::Linear => "",
+        Interp::BSpline => " (Cox-de Boor; never leaves the hull of its keys)",
+        Interp::Discrete => {
+            " (step function — the only mode that expresses unevenly spaced step values)"
+        }
+    }
+}
+
+/// Join a list the way a sentence reads: `a`, `b`, or `c`.
+fn or_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        _ => format!(
+            "{}, or {}",
+            items[..items.len() - 1].join(", "),
+            items[items.len() - 1]
+        ),
+    }
+}
+
 /// The same schema plus the guidance an agent needs but a JSON Schema cannot
 /// express. Emitted alongside so nobody has to keep two sources in sync.
 pub fn schema_with_notes() -> serde_json::Value {
+    // Derived from the types, not restated: every list below that enumerates a
+    // vocabulary is built from the enum it describes. A hand-written list here
+    // is a list that stops being true, and nothing in the build notices.
+    let (implemented, unimplemented): (Vec<String>, Vec<String>) =
+        Transition::all()
+            .iter()
+            .fold((Vec::new(), Vec::new()), |(mut yes, mut no), t| {
+                // `require_implemented` is the same answer the validator gives
+                // (E019), so the schema cannot promise a transition the
+                // validator refuses.
+                if t.require_implemented().is_ok() {
+                    yes.push(wire_name(t, "type"));
+                } else {
+                    no.push(wire_name(t, "type"));
+                }
+                (yes, no)
+            });
+
+    let ops: Vec<String> = Filter::all().iter().map(|f| wire_name(f, "op")).collect();
+
+    let interps = or_list(
+        &Interp::ALL
+            .iter()
+            .map(|m| format!("`{}`{}", m.name(), interp_note(*m)))
+            .collect::<Vec<_>>(),
+    );
+
     let mut root = serde_json::to_value(film_schema()).unwrap_or_default();
     if let Some(obj) = root.as_object_mut() {
         obj.insert(
@@ -38,18 +116,26 @@ pub fn schema_with_notes() -> serde_json::Value {
                 "time": "at / transition frames use meta.fps. src_in / src_out use the referenced asset's own rate.",
                 "captions": "A clip with caption.text belongs on a track of kind `caption` and must not name an asset.",
                 "transitions": "transition_in describes the join with the PREVIOUS clip on the same track.",
-                "transitions_implemented_v0_1": ["cut", "dissolve", "fade_to_black", "fade_from_black"],
-                "transitions_declared_but_unimplemented": ["wipe", "dip_to_color"],
+                "transitions_implemented_v0_1": implemented,
+                "transitions_declared_but_unimplemented": unimplemented,
                 "audit": "Set `intent` on every clip. It is what makes a cut reviewable later.",
-                "no_raw_ffmpeg": "Filter is a closed enum. There is no passthrough for arbitrary filter strings.",
+                "no_raw_ffmpeg": format!(
+                    "Filter is a closed enum with {} ops: {}. There is no passthrough for \
+                     arbitrary filter strings.",
+                    ops.len(),
+                    ops.iter().map(|o| format!("`{o}`")).collect::<Vec<_>>().join(", ")
+                ),
                 "animation": "A clip's animated transform is `filters: [ { motion: { x, y, scale, rotate, crop } } ]`. \
                               Each property is an independent curve. A motion curve and a static Crop/Scale/Rotate on the \
                               same clip are mutually exclusive (E032) — their composition order is undefined.",
-                "curve_timebase": "`timeline` keys are frames on the film timeline. `source_frame` keys are positions \
-                                   inside the asset, so `src_in = 10` makes key 20 the clip's tenth frame. Keys are \
-                                   frames, never seconds, and may be unevenly spaced.",
-                "curve_interp": "`linear`, `b_spline` (Cox-de Boor; never leaves the hull of its keys), or `discrete` \
-                                  (step function — the only mode that expresses unevenly spaced step values).",
+                "curve_timebase": format!(
+                    "`{}` keys are frames on the film timeline. `{}` keys are positions \
+                     inside the asset, so `src_in = 10` makes key 20 the clip's tenth frame. \
+                     Keys are frames, never seconds, and may be unevenly spaced.",
+                    Timebase::Timeline.name(),
+                    Timebase::SourceFrame.name()
+                ),
+                "curve_interp": format!("{interps}."),
                 "curve_timing": "Curves are evaluated in Rust and lowered to frame-exact trim segments before ffmpeg \
                                  runs. Do not try to express animation as a filter string.",
                 "speed": "`speed` and `speed_curve` are mutually exclusive (E030). `clip speed` clears the curve when it \

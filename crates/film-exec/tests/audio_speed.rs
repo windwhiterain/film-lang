@@ -431,7 +431,7 @@ fn no_tempo_staging_is_needed_where_atempo_would_have_needed_two_stages() {
     // old renderer's 11 ms came from. `numeric::atempo_stages` still encodes
     // that staging for the paths that speak ffmpeg; WSOLA simply has no such
     // limit, because the analysis hop is defined for any positive rate.
-    let stages = film_render::numeric::atempo_stages(4.0);
+    let stages = film_exec::numeric::atempo_stages(4.0);
     assert_eq!(
         stages,
         vec![2.0, 2.0],

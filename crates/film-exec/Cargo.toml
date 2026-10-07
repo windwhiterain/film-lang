@@ -14,12 +14,6 @@ path = "src/lib.rs"
 
 [dependencies]
 film-ir = { workspace = true }
-# Temporary, and the reason is mechanical: SPEC §5.1 puts `colour/` and the
-# numeric kernel inside film-exec, but Phase 0 and Phase 1 left them where they
-# were so film-render would keep building (it must survive until Phase 8). The
-# compositor reuses them rather than re-deriving what they already pin. This
-# edge disappears when the modules move, in Phase 8.
-film-render = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

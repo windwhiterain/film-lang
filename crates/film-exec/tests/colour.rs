@@ -23,7 +23,7 @@
 //! a broken scale factor, matrix, siting offset, bilinear weight or area divisor
 //! each turns at least one of these red.
 
-use film_render::colour::{
+use film_exec::colour::{
     ChromaSiting, Kernel, Range, Rgb, WorkingSpace, Yuv, YuvMatrix, area_sample, kernel_for,
     linear_to_srgb, quantize_code, resample_plane, resample_row, source_coordinate, srgb_to_linear,
     upconvert_chroma_row,

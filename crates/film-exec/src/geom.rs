@@ -25,7 +25,7 @@
 //! uniform zoom does not change the aspect ratio, so an aspect-preserving refit of
 //! its result is the identity. Measured on a bar pattern at 1.25x, the refit put
 //! the bars back at their untransformed positions while keeping the overflow moved
-//! them by exactly 1.25x the original spacing. `film_render::numeric::Finish`
+//! them by exactly 1.25x the original spacing. `crate::numeric::Finish`
 //! carries the measurement; this module carries the decision.
 //!
 //! # The transform
@@ -57,7 +57,7 @@
 //!
 //! # The finish, and the one thing that must never happen
 //!
-//! [`Finish`] is reused from `film_render::numeric` and answers the same question
+//! [`Finish`] is reused from `crate::numeric` and answers the same question
 //! it always did. What is new is that here it decides **which pixels the layer
 //! covers** and nothing else. The scale factor always comes from the curve; it is
 //! never re-derived from the destination size. Re-deriving it *is* the refit, and
@@ -102,11 +102,11 @@
 //!   opinion about what a layer weighs.
 
 use film_ir::{Curve, Frame, Timebase};
-use film_render::colour::{Kernel, area_sample, bilinear_sample, kernel_for};
-use film_render::numeric::{self, Finish};
 use serde::{Deserialize, Serialize};
 
 use crate::Scale as ViewScale;
+use crate::colour::{Kernel, area_sample, bilinear_sample, kernel_for};
+use crate::numeric::{self, Finish};
 use crate::plan::Rect;
 use crate::property::Property;
 

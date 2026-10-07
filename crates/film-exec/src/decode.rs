@@ -50,8 +50,8 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 
 use film_ir::Frame;
-use film_render::colour::{Rgb, Yuv};
 
+use crate::colour::{Rgb, Yuv};
 use crate::plan::{Layer, SourceColour};
 use crate::{Canvas, ExecError, Working, tool_path};
 
@@ -148,7 +148,7 @@ impl RawFrame {
 /// Convert a decoded frame into working-space RGB.
 ///
 /// The one place a decoded sample becomes a colour. Three steps, all already
-/// pinned by `film_render::colour`: divide out the range, apply the matrix, cross
+/// pinned by `crate::colour`: divide out the range, apply the matrix, cross
 /// the working-space boundary. Nothing clamps — `Rgb` documents that an
 /// out-of-gamut value is real, and saturation belongs to the write boundary.
 pub fn to_working(frame: &RawFrame, colour: SourceColour, working: Working, out: &mut [f32]) {

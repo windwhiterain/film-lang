@@ -261,7 +261,7 @@ impl Samples {
 /// sliding under the picture.
 ///
 /// The rounding is half away from zero for the same reason
-/// [`film_render::numeric::delay_millis`] rounds half up: truncation biases
+/// [`crate::numeric::delay_millis`] rounds half up: truncation biases
 /// every clip half a sample early, and across a film with many clips those
 /// biases do not cancel.
 pub fn samples_for_frames(frames: i64, fps: Fps, sample_rate: u32) -> i64 {

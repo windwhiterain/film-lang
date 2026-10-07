@@ -43,6 +43,13 @@ pub struct Issue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
     /// The offending field, as a dotted path, e.g. `tracks[0].clips[2].src_out`.
+    ///
+    /// **Invariant: one spelling for every code.** A consumer that branches on
+    /// `field` cannot also read the path out of `suggestion`, so a path that is
+    /// written differently here is a field it silently sees as absent — which is
+    /// exactly the bug W003 (no path at all) and E033 (a dot-separated,
+    /// asset-id-keyed path) both were. Every path is a sequence of bracket
+    /// indices into the document, followed by the field name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
 }
@@ -756,7 +763,8 @@ pub fn validate(film: &Film) -> Report {
                     )
                     .suggest(format!(
                         "tracks[{track_index}].clips[{b_index}].at = {a_end}"
-                    )),
+                    ))
+                    .at_field(format!("tracks[{track_index}].clips[{b_index}].at")),
                 );
             }
         }
@@ -783,7 +791,7 @@ pub fn validate(film: &Film) -> Report {
     // it produced ten frames and reported success. A cut that silently loses
     // half a shot is worse than one that refuses to load, so the declared frame
     // count is checked against what the demuxer would actually find.
-    for asset in &film.assets {
+    for (asset_index, asset) in film.assets.iter().enumerate() {
         if asset.media.kind != crate::model::MediaKind::FrameSequence {
             continue;
         }
@@ -812,7 +820,7 @@ pub fn validate(film: &Film) -> Report {
                          shot without any error. Re-render the sequence, or point the asset \
                          at the contiguous run.",
                     )
-                    .at_field(format!("assets.{}.media.duration", asset.id)),
+                    .at_field(format!("assets[{asset_index}].media.duration")),
                 );
             }
         }

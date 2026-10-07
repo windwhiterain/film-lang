@@ -39,10 +39,10 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use film_exec::blend::{self, BlendMode, Join, JoinKind, Paint, Role};
+use film_exec::colour::quantize_code;
 use film_exec::plan::Working;
 use film_exec::{EncodeSpec, ExecError, FrameLedger, Plan, Schedule, View};
 use film_ir::{Clip, Film, Frame, TrackKind, Transition};
-use film_render::colour::quantize_code;
 use support::{
     clip, expect_error, film_one_asset, fps, make_solid, probe_frame_count, require_ffmpeg,
     run_ffmpeg_bytes, scratch, track,
@@ -1021,9 +1021,9 @@ fn all_modes() -> [BlendMode; 15] {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Rgb(f32, f32, f32);
 
-impl From<Rgb> for film_render::colour::Rgb {
+impl From<Rgb> for film_exec::colour::Rgb {
     fn from(v: Rgb) -> Self {
-        film_render::colour::Rgb {
+        film_exec::colour::Rgb {
             r: v.0,
             g: v.1,
             b: v.2,
@@ -1254,8 +1254,8 @@ fn a_dissolve_is_a_normal_blend_at_its_weight_and_nothing_else() {
         (0.5, 0.5, 0.125),
     ] {
         for working in [Working::Linear, Working::GammaSrgb] {
-            let under_rgb: film_render::colour::Rgb = Rgb(under, under, under).into();
-            let over_rgb: film_render::colour::Rgb = Rgb(over, over, over).into();
+            let under_rgb: film_exec::colour::Rgb = Rgb(under, under, under).into();
+            let over_rgb: film_exec::colour::Rgb = Rgb(over, over, over).into();
             let via_mode = blend::composite(
                 working,
                 under_rgb,

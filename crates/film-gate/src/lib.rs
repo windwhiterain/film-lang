@@ -7,10 +7,12 @@
 //! That is what makes the output useful in three places a human opinion is not:
 //! a test, a CI job, and a benchmark score.
 
+pub mod config;
 pub mod gates;
 pub mod profile;
 
 use film_ir::{Film, Severity, validate};
+use gates::GateLimits;
 use serde_json::json;
 use std::path::Path;
 
@@ -19,6 +21,9 @@ use std::path::Path;
 pub struct GateReport {
     pub output: String,
     pub profile: String,
+    /// The thresholds and the window this run was held to. A verdict without
+    /// these cannot be replayed.
+    pub limits: GateLimits,
     pub findings: Vec<Finding>,
     pub error_count: usize,
     pub warning_count: usize,
@@ -35,6 +40,7 @@ impl GateReport {
         json!({
             "output": self.output,
             "profile": self.profile,
+            "limits": self.limits,
             "passed": self.passed(),
             "error_count": self.error_count,
             "warning_count": self.warning_count,
@@ -151,6 +157,7 @@ pub fn run(
     Ok(GateReport {
         output: output.display().to_string(),
         profile: opts.profile.name.to_string(),
+        limits: opts.limits(),
         findings,
         error_count,
         warning_count,
@@ -158,5 +165,6 @@ pub fn run(
     })
 }
 
+pub use config::{ConfigError, GateConfig};
 pub use gates::{Finding, GateOptions, all_gates, analyse_pcm, cut_pop_gate, read_pcm};
 pub use profile::{PROFILES, Profile, SafeArea, profile_by_name};

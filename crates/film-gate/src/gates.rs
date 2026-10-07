@@ -82,6 +82,26 @@ impl Finding {
 #[derive(Debug, Clone)]
 pub struct GateOptions {
     pub profile: Profile,
+    /// **The timeline frame the gated file's first frame carries.**
+    ///
+    /// `film-lang gate --output <file>` accepts any file, including a window
+    /// someone rendered with `film-lang look draft` or
+    /// `film_exec::render_to_file`. A windowed file's second is not the
+    /// programme's second, so without this every frame a gate reports is
+    /// shifted by the window's start — to a number that still formats as legal
+    /// timecode and still exits 0. The defect is not a crash; it is a confident
+    /// wrong answer, which is the failure class this crate exists to prevent.
+    ///
+    /// `Frame(0)` means the file is the whole programme, and is what a delivery
+    /// render of `final.mp4` is. Anything else is the window's first timeline
+    /// frame.
+    ///
+    /// `film-lang look draft` already reports the number it used as
+    /// `frame_origin`, and used to tell the agent in prose to add it to every
+    /// timecode by hand. The arithmetic belongs here: a gate that needs the
+    /// reader to re-add a number before it means anything is a gate reporting
+    /// in the reader's units rather than the programme's.
+    pub frame_origin: Frame,
     /// A cut whose worst sample-to-sample jump exceeds this fraction of the
     /// local peak is reported as a warning.
     pub pop_warn: f64,
@@ -102,6 +122,7 @@ impl Default for GateOptions {
     fn default() -> Self {
         Self {
             profile: Profile::default(),
+            frame_origin: Frame(0),
             pop_warn: 0.35,
             pop_error: 0.60,
             black_min_secs: 0.10,
@@ -131,6 +152,42 @@ impl GateOptions {
     pub fn runs(&self, gate: &str) -> bool {
         self.run.iter().any(|g| g.eq_ignore_ascii_case(gate))
     }
+
+    /// The thresholds and the window a run is actually held to.
+    ///
+    /// A report that says only "a gate failed" is not reproducible: the numbers
+    /// depend on what was in force. This is what a gate config file is merged
+    /// into, so the report can name it.
+    pub fn limits(&self) -> GateLimits {
+        GateLimits {
+            profile: self.profile.name.to_string(),
+            frame_origin: self.frame_origin,
+            pop_warn: self.pop_warn,
+            pop_error: self.pop_error,
+            black_min_secs: self.black_min_secs,
+            freeze_min_secs: self.freeze_min_secs,
+            loudness_tolerance_lu: self.loudness_tolerance_lu,
+            strict_captions: self.strict_captions,
+            run: self.run.clone(),
+        }
+    }
+}
+
+/// What a gate run was actually held to. Serialised into the report so a
+/// verdict can be replayed: without it, "no freeze fault" and "the freeze gate
+/// was asked for two seconds" are the same sentence.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GateLimits {
+    pub profile: String,
+    /// The timeline frame the gated file's first frame carries.
+    pub frame_origin: Frame,
+    pub pop_warn: f64,
+    pub pop_error: f64,
+    pub black_min_secs: f64,
+    pub freeze_min_secs: f64,
+    pub loudness_tolerance_lu: f64,
+    pub strict_captions: bool,
+    pub run: Vec<String>,
 }
 
 // ---------------------------------------------------------------- cut pops
@@ -216,23 +273,48 @@ const POP_WINDOW: f64 = 0.02;
 pub fn cut_pop_gate(film: &Film, output: &std::path::Path, opts: &GateOptions) -> Vec<Finding> {
     let mut out = Vec::new();
     let fps = film.meta.fps;
+    let origin = opts.frame_origin;
     let cuts = film_media::cut_points(film);
     if cuts.is_empty() {
         return out;
     }
 
     for cut in cuts {
-        let t = fps.frames_to_seconds(cut.0);
+        // `cut` is a timeline frame; the file under the gate starts at
+        // `origin`. A cut before the window's first frame is not in the file at
+        // all, so the boundary is inclusive at the start: a cut on the window's
+        // first frame is inside, a cut exactly one frame before it is not.
+        if cut < origin {
+            continue;
+        }
+        // The file is indexed from its own zero, so the seek is window-relative
+        // and the reported frame is the timeline one. Mixing the two — seeking
+        // with the timeline frame while reporting the timeline frame — is what
+        // made a windowed gate read the wrong 40ms and then name the right
+        // cut.
+        //
+        // There is no upper edge to test: a gated window is a contiguous range
+        // of this film, so every cut the IR knows is either inside it or not
+        // rendered, and a cut past the rendered end has no audio to measure
+        // (`analyse_pcm` reads silence as no jump at all).
+        let t = fps.frames_to_seconds(cut.0 - origin.0);
         let start = (t - POP_WINDOW).max(0.0);
         let samples = match read_pcm(output, start, POP_WINDOW * 2.0) {
             Ok(s) => s,
             Err(e) => {
-                out.push(Finding::new(
-                    "cut_pop",
-                    Severity::Warning,
-                    format!("could not read audio at the cut: {e}"),
-                    "Check the render actually contains an audio stream.",
-                ));
+                out.push(
+                    Finding::new(
+                        "cut_pop",
+                        Severity::Warning,
+                        format!("could not read audio at the cut: {e}"),
+                        "Check the render actually contains an audio stream.",
+                    )
+                    // Named, because "a cut was examined and could not be
+                    // read" and "no cut was examined" have to be tellable apart:
+                    // one is a render fault, the other is a window that did not
+                    // contain this cut at all.
+                    .at(cut, fps),
+                );
                 continue;
             }
         };
@@ -257,7 +339,7 @@ pub fn cut_pop_gate(film: &Film, output: &std::path::Path, opts: &GateOptions) -
                         m.offset * 1000.0
                     ),
                     "Add a short audio crossfade or a few milliseconds of fade at this cut: \
-                     `film-lang clip add-filter --clip <id> --op audio-fade --out 0.02`.",
+                     `film-lang clip filter <clip-id> --op audio_fade_out --value 0.02`.",
                 )
                 .at(cut, fps)
                 .with(m.ratio, opts.pop_warn),
@@ -269,10 +351,17 @@ pub fn cut_pop_gate(film: &Film, output: &std::path::Path, opts: &GateOptions) -
 
 // ---------------------------------------------------------------- picture
 
+/// Report a detector's spans as programme positions.
+///
+/// **`Span::start` is seconds into the file, not into the programme.** The file
+/// being gated may be a window, so the frame and the "into the programme"
+/// number are both rebased by `origin`; reading them as-is produces a
+/// timecode that is formatted correctly and points at the wrong shot.
 fn span_findings(
     gate: &str,
     spans: &[Span],
     film: &Film,
+    origin: Frame,
     limit_secs: f64,
     what: &str,
     fix: &str,
@@ -282,18 +371,18 @@ fn span_findings(
         .iter()
         .filter(|s| s.duration() >= limit_secs)
         .map(|s| {
-            let frame = Frame(fps.seconds_to_frames(s.start));
+            let timeline = Frame(origin.0 + fps.seconds_to_frames(s.start));
             Finding::new(
                 gate,
                 Severity::Error,
                 format!(
                     "{what} for {:.2}s starting at {:.2}s into the programme",
                     s.duration(),
-                    s.start
+                    fps.frames_to_seconds(timeline.0)
                 ),
                 fix.to_string(),
             )
-            .at(frame, fps)
+            .at(timeline, fps)
             .with(s.duration(), limit_secs)
         })
         .collect()
@@ -309,6 +398,7 @@ pub fn black_gate(
         "black_frame",
         &spans,
         film,
+        opts.frame_origin,
         opts.black_min_secs,
         "picture reached absolute zero",
         "The chain stopped delivering picture, which is a fault rather than a look: \
@@ -328,6 +418,7 @@ pub fn freeze_gate(
         "freeze_frame",
         &spans,
         film,
+        opts.frame_origin,
         opts.freeze_min_secs,
         "picture is frozen",
         "A still frame this long reads as a rendering fault. Check for a source clip whose \
@@ -361,7 +452,16 @@ pub fn caption_gate(film: &Film, opts: &GateOptions) -> Vec<Finding> {
     let fps = film.meta.fps;
     let (w, h) = (film.output.width, film.output.height);
 
-    for (at, _dur, body, style) in captions_of(film) {
+    for (at, dur, body, style) in captions_of(film) {
+        // A cue's frames are already timeline frames — the gate reads them from
+        // the IR, not from the file — so nothing here is rebased. What still
+        // has to be asked is whether the cue is *in the rendered file at all*:
+        // gating a window must not report a caption that window never
+        // delivered, or an agent is sent to fix pixels nobody rendered. A cue
+        // ending exactly on the window's first frame is outside it.
+        if at.0 + dur.0 <= opts.frame_origin.0 {
+            continue;
+        }
         let b = caption_box(&body, &style, w, h);
         let breach = safe_area_breach(&b, &opts.profile, w, h);
         if breach <= 0.0 {
@@ -400,12 +500,33 @@ pub fn caption_gate(film: &Film, opts: &GateOptions) -> Vec<Finding> {
 
 // ---------------------------------------------------------------- audio
 
+/// Loudness, against two different targets, as two findings.
+///
+/// The two questions are not the same question and collapse to one only if you
+/// accept an answer nobody can act on:
+///
+/// * **Did the render hit the document?** `film.audio.integrated_lufs` is what
+///   the film says it wants. The render is measured against it, and a miss is a
+///   render fault: the document asked for a level and the pixels do not have it.
+/// * **Does the document suit the platform?** [`Profile::target_lufs`] is what
+///   the delivery target expects. The same measurement is compared against it
+///   too, and a disagreement is a *choice* — it is not a fault, so it is a
+///   warning.
+///
+/// They come apart in practice: `film-lang audio set --lufs -23` satisfies the
+/// first and, on a social profile, is exactly what trips the second. Reported
+/// as one finding, the reader has to guess which one they are looking at.
+///
+/// **Origin-independent by construction.** `measure_loudness` reads the whole
+/// file, and a window is not a programme: rebasing a window's loudness would
+/// mean inventing the loudness of the part nobody rendered. `frame_origin`
+/// therefore does not enter this gate, and the comment is here so the next
+/// reader does not go looking for a rebasing that is deliberately absent.
 pub fn loudness_gate(
     film: &Film,
     output: &std::path::Path,
     opts: &GateOptions,
 ) -> Result<Vec<Finding>, film_media::MediaError> {
-    let target = film.audio.integrated_lufs;
     let Some(measured) = film_media::measure_loudness(output)? else {
         return Ok(vec![Finding::new(
             "loudness",
@@ -414,32 +535,84 @@ pub fn loudness_gate(
             "If this cut is meant to have sound, the render produced an unusable audio stream.",
         )]);
     };
-    let delta = (measured - target).abs();
-    if delta <= opts.loudness_tolerance_lu {
-        return Ok(Vec::new());
+
+    let mut out = Vec::new();
+
+    let document_target = film.audio.integrated_lufs;
+    let miss = (measured - document_target).abs();
+    if miss > opts.loudness_tolerance_lu {
+        out.push(
+            Finding::new(
+                "loudness",
+                if miss > 3.0 {
+                    Severity::Error
+                } else {
+                    Severity::Warning
+                },
+                format!(
+                    "integrated loudness is {measured:.1} LUFS against the document's \
+                     {document_target:.1} LUFS target ({miss:.1} LU away), so the render \
+                     did not hit what the film asks for",
+                    measured = measured,
+                    document_target = document_target,
+                    miss = miss
+                ),
+                format!(
+                    "State the target the render should have reached with \
+                     `film-lang audio set --lufs {document_target:.1}`, then re-run; or \
+                     accept this measurement by raising `loudness_tolerance_lu` in a gate \
+                     config passed as `--gate-config <path>`.",
+                    document_target = document_target
+                ),
+            )
+            .with(measured, document_target),
+        );
     }
-    let sev = if delta > 3.0 {
-        Severity::Error
-    } else {
-        Severity::Warning
-    };
-    Ok(vec![
-        Finding::new(
-            "loudness",
-            sev,
-            format!(
-                "integrated loudness is {measured:.1} LUFS against a {target:.1} LUFS target \
-                 ({delta:.1} LU away)",
-                measured = measured,
-                target = target
-            ),
-            "Set the target with `film-lang audio set --lufs <n>`, or accept it and set \
-             `--tolerance`.",
-        )
-        .with(measured, target),
-    ])
+
+    let platform_target = opts.profile.target_lufs;
+    // Skipped when the platform asks for what the document already asks for.
+    // Then the two findings would be one measurement restated with a
+    // different severity — an agent reading "loudness: Error" and
+    // "loudness_platform: Warning" about the same 13 LU miss has been told
+    // something contradictory, not something precise. There is no second
+    // question to answer.
+    if (platform_target - document_target).abs() > opts.loudness_tolerance_lu {
+        let disagree = (measured - platform_target).abs();
+        if disagree > opts.loudness_tolerance_lu {
+            out.push(
+                Finding::new(
+                    "loudness_platform",
+                    Severity::Warning,
+                    format!(
+                        "integrated loudness is {measured:.1} LUFS, but profile `{}` expects \
+                         {platform_target:.1} LUFS ({disagree:.1} LU away): the render is fine, \
+                         the document is aimed at a different platform",
+                        opts.profile.name,
+                        measured = measured,
+                        platform_target = platform_target,
+                        disagree = disagree
+                    ),
+                    format!(
+                        "`film-lang audio set --lufs {platform_target:.1}` moves the document \
+                         onto `{name}`, or pass `--profile` for a target you did intend; \
+                         `film-lang audio show` prints what the document currently asks for.",
+                        platform_target = platform_target,
+                        name = opts.profile.name
+                    ),
+                )
+                .with(measured, platform_target),
+            );
+        }
+    }
+
+    Ok(out)
 }
 
+/// Audio/video drift between the two delivered streams.
+///
+/// **Origin-independent**, like `loudness_gate`: it compares the durations of
+/// the file's own two streams, so there is no position to rebase and
+/// `frame_origin` does not appear here.
 pub fn av_drift_gate(
     film: &Film,
     output: &std::path::Path,

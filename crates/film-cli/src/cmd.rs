@@ -112,6 +112,10 @@ pub struct RunArgs {
     /// Render but do not gate.
     #[arg(long, default_value_t = false)]
     skip_gate: bool,
+    /// JSON file of gate thresholds, merged over the defaults. Unknown keys
+    /// are an error: a silently ignored threshold is a gate that did not run.
+    #[arg(long)]
+    gate_config: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -141,6 +145,10 @@ pub struct GateArgs {
     /// Treat a marginal caption safe-area breach as an error.
     #[arg(long)]
     strict: bool,
+    /// JSON file of gate thresholds, merged over the defaults. Unknown keys
+    /// are an error: a silently ignored threshold is a gate that did not run.
+    #[arg(long)]
+    gate_config: Option<PathBuf>,
 }
 
 // ---------------------------------------------------------------- top level
@@ -778,6 +786,70 @@ fn merge_into(target: &mut serde_json::Value, patch: &serde_json::Value) -> Resu
     }
 }
 
+/// Build gate options from the surface the CLI exposes.
+///
+/// One function for both `run` and `gate`, because the two construction sites
+/// drifted once already: `gate` grew `--strict` and `run` never did, and every
+/// threshold sat at `Default::default()` on both.
+///
+/// **Precedence: defaults, then the config file, then the flags.** A flag the
+/// user typed wins over a document, and with no config file the result is
+/// byte-for-byte what it was before config files existed. `--strict` is a
+/// switch rather than a value, so it can only turn the setting on; turning it
+/// off again is a job for the config file, which has both directions.
+fn gate_options(
+    profile_name: &str,
+    gate_config: Option<&Path>,
+    only: Option<&str>,
+    strict: bool,
+) -> Result<GateOptions, CliError> {
+    let profile = profile_by_name(profile_name).ok_or_else(|| {
+        CliError::usage(format!(
+            "unknown profile `{profile_name}`. Available: {}",
+            film_gate::PROFILES
+                .iter()
+                .map(|p| p.name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    })?;
+    let mut opts = GateOptions {
+        profile: *profile,
+        ..Default::default()
+    };
+
+    if let Some(path) = gate_config {
+        film_gate::GateConfig::apply_file(path, &mut opts).map_err(|e| {
+            CliError::usage(format!(
+                "{e}. A gate config may contain: {}",
+                film_gate::GateConfig::FIELDS.join(", ")
+            ))
+        })?;
+    }
+
+    if let Some(only) = only {
+        let known = film_gate::all_gates();
+        let list: Vec<String> = only
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for g in &list {
+            if !known.iter().any(|k| k.eq_ignore_ascii_case(g)) {
+                return Err(CliError::usage(format!(
+                    "unknown gate `{g}`. Available: {}",
+                    known.join(", ")
+                )));
+            }
+        }
+        opts.run = list;
+    }
+    if strict {
+        opts.strict_captions = true;
+    }
+    Ok(opts)
+}
+
 /// check -> plan -> render -> gate.
 ///
 /// The four steps are unchanged; what is behind them is not. `run` compiles the
@@ -829,7 +901,7 @@ pub fn run(a: &RunArgs, fallback: &Path, out: &Out) -> Result<(), CliError> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let done = film_exec::render::render_to_file(
+    let done = match film_exec::render::render_to_file(
         &plan,
         &root,
         view,
@@ -837,7 +909,31 @@ pub fn run(a: &RunArgs, fallback: &Path, out: &Out) -> Result<(), CliError> {
         &dest,
         &spec,
         film_exec::DecodeConfig::default(),
-    )?;
+    ) {
+        Ok(done) => done,
+        Err(e) => {
+            // Without a stage this reports `null`, which is what a missing
+            // ffmpeg and a bad argument both report — and they want opposite
+            // responses. The render never produced a file, so saying so is the
+            // one thing an agent needs from here.
+            let cause = CliError::from(e);
+            let e = CliError::Reported(
+                "run:render",
+                format!("the render did not produce `{}`: {cause}", dest.display()),
+            );
+            out.verdict(
+                cause.to_string(),
+                json!({
+                    "phase": "render",
+                    "rendered": false,
+                    "ir": ir.display().to_string(),
+                    "output": dest.display().to_string(),
+                }),
+                &e,
+            );
+            return Err(e);
+        }
+    };
 
     let mut rendered = json!({
         "ok": true,
@@ -867,37 +963,16 @@ pub fn run(a: &RunArgs, fallback: &Path, out: &Out) -> Result<(), CliError> {
     }
 
     let profile_name = a.profile.clone().unwrap_or_else(|| "master".into());
-    let profile = profile_by_name(&profile_name).ok_or_else(|| {
-        CliError::usage(format!(
-            "unknown profile `{profile_name}`. Available: {}",
-            film_gate::PROFILES
-                .iter()
-                .map(|p| p.name)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
-    })?;
-    let mut opts = GateOptions {
-        profile: *profile,
-        ..Default::default()
-    };
-    if let Some(only) = &a.only {
-        let known = film_gate::all_gates();
-        let list: Vec<String> = only
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        for g in &list {
-            if !known.iter().any(|k| k.eq_ignore_ascii_case(g)) {
-                return Err(CliError::usage(format!(
-                    "unknown gate `{g}`. Available: {}",
-                    known.join(", ")
-                )));
-            }
-        }
-        opts.run = list;
-    }
+    // `run` renders `plan.delivery_range()`, which is the whole programme, so
+    // the file's first frame is timeline frame 0. A window render is not a
+    // `run` and must not borrow this answer.
+    let mut opts = gate_options(
+        &profile_name,
+        a.gate_config.as_deref(),
+        a.only.as_deref(),
+        false,
+    )?;
+    opts.frame_origin = Frame(0);
 
     let g = film_gate::run(&film, &dest, &opts)?;
     let mut payload = g.to_json();
@@ -2349,39 +2424,17 @@ pub fn look(a: &LookCmd, path: &Path, root: &Path, out: &Out) -> Result<(), CliE
 pub fn gate(a: &GateArgs, path: &Path, out: &Out) -> Result<(), CliError> {
     let f = project::load(path)?;
     let dest = a.output.clone().unwrap_or_else(|| default_out("final.mp4"));
-    let profile = profile_by_name(&a.profile).ok_or_else(|| {
-        CliError::Usage(format!(
-            "unknown profile `{}`. Available: {}",
-            a.profile,
-            film_gate::PROFILES
-                .iter()
-                .map(|p| p.name)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
-    })?;
-    let mut opts = GateOptions {
-        profile: *profile,
-        strict_captions: a.strict,
-        ..Default::default()
-    };
-    if let Some(only) = &a.only {
-        let list: Vec<String> = only
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let known = film_gate::all_gates();
-        for g in &list {
-            if !known.iter().any(|k| k.eq_ignore_ascii_case(g)) {
-                return Err(CliError::Usage(format!(
-                    "unknown gate `{g}`. Available: {}",
-                    known.join(", ")
-                )));
-            }
-        }
-        opts.run = list;
-    }
+    let opts = gate_options(
+        &a.profile,
+        a.gate_config.as_deref(),
+        a.only.as_deref(),
+        a.strict,
+    )?;
+    // `GateOptions::frame_origin` stays at its `Frame(0)` default here: `gate`
+    // is handed a delivery render far more often than a window, and a window
+    // cannot be told apart from a whole film by looking at the file. The
+    // caller that renders a window has the origin in hand and must say so —
+    // guessing wrong yields timecodes that are well-formed and wrong.
 
     let report = film_gate::run(&f, &dest, &opts)?;
     if report.passed() {

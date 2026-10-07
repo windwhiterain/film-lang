@@ -37,14 +37,18 @@
 //! * **It needs one loop, not N.** Every live cue would need its own
 //!   in-lockstep reader and its own stacking order. There is exactly one place
 //!   in this crate where "which frame is next" is answered, and this keeps it.
-//! * **A window with no caption opens nothing.** [`window_cues`] is a question
-//!   about the *window*, not about the film, so a sparse film and a window
-//!   before its first cue both cost zero subprocesses.
+//! * **A window with no caption opens nothing.** [`super::window_cues`] is a
+//!   question about the *window*, not about the film, so a sparse film and a
+//!   window before its first cue both cost zero subprocesses.
 //!
 //! The cost of the shape is that libass rasterises every frame of the window,
-//! including the frames where nothing is on screen. That is measured in
-//! `tests/caption_pixels.rs::caption_rasterisation_costs_less_than_the_render`
-//! rather than asserted here.
+//! including the frames where nothing is on screen. There is deliberately **no
+//! test for that number**: a wall-clock assertion in a test suite is a flake
+//! waiting for a busy CI box, and the two properties that make it safe are
+//! structural rather than temporal — the window with no cue opens nothing
+//! (`a_window_that_misses_every_cue_opens_no_rasteriser`), and the stream is
+//! piped rather than kept (`OVERLAY_BACKLOG`). The measurement is in the
+//! commit that introduced this file.
 //!
 //! # The three options that are load-bearing
 //!
@@ -252,8 +256,10 @@ impl Rasteriser {
     /// Start rasterising `cues` for `window`, writing the document into `work_dir`.
     ///
     /// `cues` must already be rebased onto the window by
-    /// [`super::window_cues`]; this function does not know where the window
-    /// started and must not be asked.
+    /// [`super::window_cues`] — the *offset* arithmetic belongs there and only
+    /// there. `window.origin` is used to label the first overlay so that
+    /// [`Rasteriser::overlay_at`] can be asked in timeline frames; it is never
+    /// used to shift anything.
     ///
     /// `work_dir` is the render root. It exists because libass reads a *file* and
     /// the filter argument cannot safely carry a path — see the module docs.
@@ -262,10 +268,14 @@ impl Rasteriser {
         cues: &[Captions],
         work_dir: &Path,
     ) -> Result<Rasteriser, ExecError> {
+        // Defensive: `Renderer::open_captions` cannot reach this, because a window
+        // with no frames rebases every cue away and so has nothing to open. The
+        // error is framed the same way as the short-pipe case it resembles, since
+        // a caller who gets here has exactly that problem.
         if window.count.0 <= 0 {
             return Err(ExecError::CaptionOverlayShort {
-                produced: Frame(0),
-                wanted: Frame(0),
+                produced: Frame(window.origin.0 - 1),
+                wanted: window.origin,
             });
         }
         // `<pid>-<n>.ass`: the pid so two processes sharing a render root cannot

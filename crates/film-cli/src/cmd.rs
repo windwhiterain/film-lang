@@ -2220,7 +2220,8 @@ pub enum LookCmd {
     Cut(preview::CutArgs),
     /// A low-resolution, watchable file of a range.
     ///
-    /// Reports `frame_origin`: the file starts there, not at zero.
+    /// Reports `frame_origin`: the file starts there, not at zero. Hand it to
+    /// `film-lang gate --frame-origin` to have the gates report timeline timecodes.
     Draft(preview::DraftArgs),
     /// The timeline as data — cuts, durations, caption windows, no pixels.
     Timeline(preview::TimelineArgs),

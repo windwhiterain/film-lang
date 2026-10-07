@@ -177,10 +177,9 @@ pub fn schema(a: &SchemaArgs, out: &Out) -> Result<(), CliError> {
         std::fs::write(p, serde_json::to_string_pretty(&v)?)?;
     }
     out.ok(
-        if a.out.is_some() {
-            format!("schema written to `{}`", a.out.as_ref().unwrap().display())
-        } else {
-            "film-lang IR schema (frames are the only time unit)".to_string()
+        match &a.out {
+            Some(path) => format!("schema written to `{}`", path.display()),
+            None => "film-lang IR schema (frames are the only time unit)".to_string(),
         },
         v,
     );
@@ -193,7 +192,7 @@ pub fn show(path: &Path, out: &Out) -> Result<(), CliError> {
     let lines = format!(
         "{} — {}\n{} fps, {}x{}, {} frames ({})\n{} asset(s), {} track(s)",
         f.meta.name,
-        path.display().to_string(),
+        path.display(),
         f.meta.fps,
         f.meta.width,
         f.meta.height,
@@ -492,7 +491,7 @@ pub fn check(a: &CheckArgs, fallback: &Path, out: &Out) -> Result<(), CliError> 
         out.ok(
             format!(
                 "{} — {} clips, {} cut(s), {} frames ({}), {}\n{}",
-                ir.display().to_string(),
+                ir.display(),
                 film.tracks.iter().map(|t| t.clips.len()).sum::<usize>(),
                 cuts.len(),
                 total.0,
@@ -631,7 +630,7 @@ pub fn patch(a: &PatchArgs, fallback: &Path, out: &Out) -> Result<(), CliError> 
                             probe.display()
                         )));
                     }
-                    let root = project::root_of(&fallback);
+                    let root = project::root_of(fallback);
                     let mut obj = v.as_object().cloned().unwrap_or_default();
                     obj.remove("probe");
                     obj.insert("id".into(), json!(id));
@@ -1209,7 +1208,7 @@ pub fn asset(a: &AssetCmd, path: &Path, root: &Path, out: &Out) -> Result<(), Cl
                             .join(", ")
                     ))
                 })?;
-                out.ok(format!("{}", serde_json::to_string_pretty(x)?), x);
+                out.ok(serde_json::to_string_pretty(x)?, x);
             }
             AssetCmd::Probe { file } => {
                 let raw = film_media::probe_raw(file)?;
@@ -1986,10 +1985,13 @@ fn no_clip(id: &str, known: &str) -> CliError {
 
 // ---------------------------------------------------------------- captions
 
+// `CaptionAdd` is boxed because `List` is a unit variant: unboxed, every
+// `caption` invocation — including the ones that only list — carried the add's
+// whole argument block. The box changes the enum's size, not the command line.
 #[derive(clap::Subcommand)]
 pub enum CaptionCmd {
     /// Add a subtitle clip. Creates a caption track if none exists.
-    Add(CaptionAdd),
+    Add(Box<CaptionAdd>),
     /// List subtitle clips.
     List,
 }
@@ -2299,7 +2301,6 @@ pub fn look(a: &LookCmd, path: &Path, root: &Path, out: &Out) -> Result<(), CliE
         cell_width,
         label: !no_label,
         font: None,
-        ..Default::default()
     };
 
     match a {

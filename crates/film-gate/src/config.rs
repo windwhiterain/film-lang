@@ -47,6 +47,22 @@ pub enum ConfigError {
          could never reach its error"
     )]
     InvertedPop { path: String, warn: f64, error: f64 },
+    /// A threshold outside the domain its gate compares in.
+    ///
+    /// Same failure shape as an unknown field: the document parses, the gate
+    /// does not do what it says, and the report reads as a pass. `-1` on a
+    /// tolerance means the comparison is never true and the gate is silent for
+    /// ever; `1e400` parses to infinity and the comparison is permanently
+    /// false; `-1` on a minimum-seconds threshold fires the gate on every
+    /// frame.
+    #[error("`{path}` sets `{field}` to {value}, which is not a {domain}")]
+    OutOfDomain {
+        path: String,
+        field: &'static str,
+        value: f64,
+        /// What the field would have to be, in words.
+        domain: &'static str,
+    },
 }
 
 /// A partial set of gate thresholds.
@@ -111,23 +127,38 @@ impl GateConfig {
     /// does, so a config that says `["loudness"]` means the loudness gate and
     /// not "the defaults plus loudness".
     pub fn merge_into(&self, path: &str, opts: &mut GateOptions) -> Result<(), ConfigError> {
+        // Merged into a copy and committed at the end. `InvertedPop` is
+        // relational — it can only be decided once *every* threshold is in
+        // place — so a document that fails it would otherwise already have
+        // written the fields that came before the offending one. A config that
+        // does not apply must not apply halfway.
+        let mut next = opts.clone();
+
+        // Checked before anything is written into `next`.
+        for (field, value) in self.durations() {
+            check_non_negative(path, field, value)?;
+        }
+        for (field, value) in self.ratios() {
+            check_ratio(path, field, value)?;
+        }
+
         if let Some(v) = self.pop_warn {
-            opts.pop_warn = v;
+            next.pop_warn = v;
         }
         if let Some(v) = self.pop_error {
-            opts.pop_error = v;
+            next.pop_error = v;
         }
         if let Some(v) = self.black_min_secs {
-            opts.black_min_secs = v;
+            next.black_min_secs = v;
         }
         if let Some(v) = self.freeze_min_secs {
-            opts.freeze_min_secs = v;
+            next.freeze_min_secs = v;
         }
         if let Some(v) = self.loudness_tolerance_lu {
-            opts.loudness_tolerance_lu = v;
+            next.loudness_tolerance_lu = v;
         }
         if let Some(v) = self.strict_captions {
-            opts.strict_captions = v;
+            next.strict_captions = v;
         }
         if let Some(list) = &self.run {
             let known = all_gates();
@@ -140,16 +171,36 @@ impl GateConfig {
                     });
                 }
             }
-            opts.run = list.clone();
+            next.run = list.clone();
         }
-        if opts.pop_error < opts.pop_warn {
+        if next.pop_error < next.pop_warn {
             return Err(ConfigError::InvertedPop {
                 path: path.to_string(),
-                warn: opts.pop_warn,
-                error: opts.pop_error,
+                warn: next.pop_warn,
+                error: next.pop_error,
             });
         }
+
+        *opts = next;
         Ok(())
+    }
+
+    /// Every threshold this document sets, paired with the key that set it.
+    ///
+    /// Enumerated rather than reflected so that adding a field without adding
+    /// it here is a visible omission, and so each field can be tested on its
+    /// own — a test that loops over a list would pass on a list it forgot.
+    fn durations(&self) -> [(&'static str, Option<f64>); 3] {
+        [
+            ("black_min_secs", self.black_min_secs),
+            ("freeze_min_secs", self.freeze_min_secs),
+            ("loudness_tolerance_lu", self.loudness_tolerance_lu),
+        ]
+    }
+
+    /// The two cut-pop thresholds, which are ratios rather than durations.
+    fn ratios(&self) -> [(&'static str, Option<f64>); 2] {
+        [("pop_warn", self.pop_warn), ("pop_error", self.pop_error)]
     }
 
     /// Load a file and merge it over `opts` in one step.
@@ -157,4 +208,54 @@ impl GateConfig {
         let cfg = Self::load(path)?;
         cfg.merge_into(&path.display().to_string(), opts)
     }
+}
+
+/// A duration or a tolerance: finite, and not negative.
+///
+/// **Bounded above only by finiteness.** A very large minimum-seconds is a
+/// policy someone might genuinely mean — "only call a two-hour freeze a fault"
+/// — and the report says what limit was in force, so it cannot be mistaken for
+/// a gate that passed. A *negative* one has no reading at all: it makes every
+/// span look like a fault, or, on a tolerance, makes the gate permanently
+/// silent.
+///
+/// `is_finite` is checked even though `serde_json` currently rejects `1e400`
+/// as "number out of range" before this runs. The rejection is real but it is
+/// serde's message, it says nothing about which threshold, and it is not
+/// contract — a parser that hands back infinity is the case this guards.
+fn check_non_negative(
+    path: &str,
+    field: &'static str,
+    value: Option<f64>,
+) -> Result<(), ConfigError> {
+    let Some(value) = value else { return Ok(()) };
+    if !value.is_finite() || value < 0.0 {
+        return Err(ConfigError::OutOfDomain {
+            path: path.to_string(),
+            field,
+            value,
+            domain: "finite number of seconds or LU, zero or more",
+        });
+    }
+    Ok(())
+}
+
+/// A cut-pop threshold: a fraction of the local peak, so `0.0..=1.0`.
+///
+/// **Bounded above at 1.0, unlike the durations.** `analyse_pcm` computes
+/// `worst_step / peak_amplitude`, which cannot exceed 1 by construction, so a
+/// ratio above 1 is not a lenient policy — it is a gate whose warning can
+/// never fire and whose error fires on any splice. Rejecting it says so at the
+/// config instead of leaving the numbers in a report where nobody reads them.
+fn check_ratio(path: &str, field: &'static str, value: Option<f64>) -> Result<(), ConfigError> {
+    let Some(value) = value else { return Ok(()) };
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(ConfigError::OutOfDomain {
+            path: path.to_string(),
+            field,
+            value,
+            domain: "ratio of peak amplitude, between 0 and 1",
+        });
+    }
+    Ok(())
 }

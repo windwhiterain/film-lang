@@ -19,3 +19,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
+
+# The window tests render a real range through the same compositor a delivery
+# render uses, because a gate that only ever sees frame 0 is a gate that was
+# never tested against the defect it exists to close.
+[dev-dependencies]
+film-exec = { workspace = true }

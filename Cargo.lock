@@ -170,6 +170,7 @@ name = "film-gate"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "film-exec",
  "film-ir",
  "film-media",
  "serde",

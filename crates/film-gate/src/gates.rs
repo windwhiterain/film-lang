@@ -296,12 +296,19 @@ pub fn cut_pop_gate(film: &Film, output: &std::path::Path, opts: &GateOptions) -
         let samples = match read_pcm(output, start, POP_WINDOW * 2.0) {
             Ok(s) => s,
             Err(e) => {
-                out.push(Finding::new(
-                    "cut_pop",
-                    Severity::Warning,
-                    format!("could not read audio at the cut: {e}"),
-                    "Check the render actually contains an audio stream.",
-                ));
+                out.push(
+                    Finding::new(
+                        "cut_pop",
+                        Severity::Warning,
+                        format!("could not read audio at the cut: {e}"),
+                        "Check the render actually contains an audio stream.",
+                    )
+                    // Named, because "a cut was examined and could not be
+                    // read" and "no cut was examined" have to be tellable apart:
+                    // one is a render fault, the other is a window that did not
+                    // contain this cut at all.
+                    .at(cut, fps),
+                );
                 continue;
             }
         };
@@ -557,31 +564,39 @@ pub fn loudness_gate(
     }
 
     let platform_target = opts.profile.target_lufs;
-    let disagree = (measured - platform_target).abs();
-    if disagree > opts.loudness_tolerance_lu {
-        out.push(
-            Finding::new(
-                "loudness_platform",
-                Severity::Warning,
-                format!(
-                    "integrated loudness is {measured:.1} LUFS, but profile `{}` expects \
-                     {platform_target:.1} LUFS ({disagree:.1} LU away): the render is fine, \
-                     the document is aimed at a different platform",
-                    opts.profile.name,
-                    measured = measured,
-                    platform_target = platform_target,
-                    disagree = disagree
-                ),
-                format!(
-                    "`film-lang audio set --lufs {platform_target:.1}` moves the document \
-                     onto `{name}`, or pass `--profile` for a target you did intend; \
-                     `film-lang audio show` prints what the document currently asks for.",
-                    platform_target = platform_target,
-                    name = opts.profile.name
-                ),
-            )
-            .with(measured, platform_target),
-        );
+    // Skipped when the platform asks for what the document already asks for.
+    // Then the two findings would be one measurement restated with a
+    // different severity — an agent reading "loudness: Error" and
+    // "loudness_platform: Warning" about the same 13 LU miss has been told
+    // something contradictory, not something precise. There is no second
+    // question to answer.
+    if (platform_target - document_target).abs() > opts.loudness_tolerance_lu {
+        let disagree = (measured - platform_target).abs();
+        if disagree > opts.loudness_tolerance_lu {
+            out.push(
+                Finding::new(
+                    "loudness_platform",
+                    Severity::Warning,
+                    format!(
+                        "integrated loudness is {measured:.1} LUFS, but profile `{}` expects \
+                         {platform_target:.1} LUFS ({disagree:.1} LU away): the render is fine, \
+                         the document is aimed at a different platform",
+                        opts.profile.name,
+                        measured = measured,
+                        platform_target = platform_target,
+                        disagree = disagree
+                    ),
+                    format!(
+                        "`film-lang audio set --lufs {platform_target:.1}` moves the document \
+                         onto `{name}`, or pass `--profile` for a target you did intend; \
+                         `film-lang audio show` prints what the document currently asks for.",
+                        platform_target = platform_target,
+                        name = opts.profile.name
+                    ),
+                )
+                .with(measured, platform_target),
+            );
+        }
     }
 
     Ok(out)

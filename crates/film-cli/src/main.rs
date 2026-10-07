@@ -11,6 +11,8 @@
 
 mod cmd;
 mod out;
+mod plan_report;
+mod preview;
 mod project;
 
 use clap::{Parser, Subcommand};
@@ -58,7 +60,9 @@ enum Cmd {
     Check(cmd::CheckArgs),
     /// Apply a JSON patch (add/change/remove by id) atomically.
     Patch(cmd::PatchArgs),
-    /// check -> plan -> render -> gate, in one shot.
+    /// check -> plan -> render -> gate, in one shot. `--plan-only` stops after
+    /// the plan and prints the resolved film; `--skip-gate` stops after the
+    /// render.
     Run(cmd::RunArgs),
 
     /// Print the whole film document.
@@ -87,10 +91,6 @@ enum Cmd {
     #[command(subcommand)]
     Look(cmd::LookCmd),
 
-    /// Compile the IR to ffmpeg arguments without running anything.
-    Plan(cmd::OutputArgs),
-    /// Render the film.
-    Render(cmd::OutputArgs),
     /// Run the quality gates over a rendered file.
     Gate(cmd::GateArgs),
     /// Check the local environment: ffmpeg, ffprobe, fonts, encoders.
@@ -117,8 +117,6 @@ fn main() {
         Cmd::Caption(a) => cmd::caption(a, &cli.path, &out),
         Cmd::Audio(a) => cmd::audio(a, &cli.path, &out),
         Cmd::Look(a) => cmd::look(a, &cli.path, &root, &out),
-        Cmd::Plan(a) => cmd::plan(a, &cli.path, &root, &out),
-        Cmd::Render(a) => cmd::render(a, &cli.path, &root, &out),
         Cmd::Gate(a) => cmd::gate(a, &cli.path, &out),
         Cmd::Doctor(_) => cmd::doctor(&out),
     };

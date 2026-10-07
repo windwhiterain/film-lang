@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 film-ir = { workspace = true }
 film-media = { workspace = true }
-film-render = { workspace = true }
+film-exec = { workspace = true }
 film-gate = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

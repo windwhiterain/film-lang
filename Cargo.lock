@@ -145,10 +145,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "film-exec",
  "film-gate",
  "film-ir",
  "film-media",
- "film-render",
  "serde",
  "serde_json",
  "thiserror",

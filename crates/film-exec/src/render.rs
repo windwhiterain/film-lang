@@ -88,6 +88,15 @@ impl Renderer {
         &self.schedule
     }
 
+    /// How many decoder subprocesses this renderer has opened over its lifetime.
+    ///
+    /// The cost of a preview, stated rather than assumed: a storyboard samples a
+    /// window, and the number of spawns is the number of contiguous runs its
+    /// samples formed.
+    pub fn decoders_opened(&self) -> u64 {
+        self.decoders_opened
+    }
+
     /// The same plan at a different size. A contact sheet is this, not a
     /// different renderer.
     pub fn at_view(&self, view: View) -> Renderer {
@@ -95,6 +104,23 @@ impl Renderer {
             plan: self.plan.clone(),
             root: self.root.clone(),
             view,
+            decode: self.decode.clone(),
+            schedule: self.schedule.clone(),
+            decoders_opened: 0,
+        }
+    }
+
+    /// Another renderer over the same film, sharing nothing with this one.
+    ///
+    /// The pull loop keeps its decoders inside the iterator it hands out, so two
+    /// renderers are two independent sets of subprocesses — which is what lets
+    /// a preview pull several windows of one film **at once** without sharing
+    /// any state and without a second code path. See [`crate::preview`].
+    pub fn fork(&self) -> Renderer {
+        Renderer {
+            plan: self.plan.clone(),
+            root: self.root.clone(),
+            view: self.view.clone(),
             decode: self.decode.clone(),
             schedule: self.schedule.clone(),
             decoders_opened: 0,
@@ -477,7 +503,14 @@ pub fn render_to_file(
 
     let mut spec = spec.clone();
     spec.audio = mixdown.as_ref().map(|m| {
-        crate::encode::AudioInput::new(m.path.clone(), m.format, audio_codec_for(&spec.container))
+        crate::encode::AudioInput::new(
+            m.path.clone(),
+            m.format,
+            spec.audio_codec
+                .clone()
+                .unwrap_or_else(|| audio_codec_for(&spec.container).to_string()),
+            spec.audio_bitrate.clone(),
+        )
     });
 
     let mut encoder = Encoder::open(out, &spec)?;
@@ -502,12 +535,14 @@ pub fn render_to_file(
     })
 }
 
-/// The audio codec a container can actually hold.
+/// The audio codec a container can actually hold, for a caller that named none.
 ///
-/// Named here rather than left to the caller because getting it wrong is a
-/// **post-encode** failure: ffmpeg accepts `aac` into an `mp4` and refuses it
-/// into a `mkv` with a container-support error, which is a confusing way to
-/// learn a codec list.
+/// The fallback, not the decision: `EncodeSpec::audio_codec` is what the
+/// document asked for, and this is consulted only when a caller had no document
+/// in hand. It exists rather than defaulting to `aac` because getting it wrong is
+/// a **post-encode** failure — ffmpeg accepts `aac` into an `mp4` and refuses it
+/// into a `mkv` with a container-support error, which is a confusing way to learn
+/// a codec list.
 fn audio_codec_for(container: &str) -> &'static str {
     match container {
         "wav" => "pcm_s16le",

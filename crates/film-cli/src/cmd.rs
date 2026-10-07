@@ -1,6 +1,8 @@
 //! Command implementations.
 
 use crate::out::{CliError, Out};
+use crate::plan_report;
+use crate::preview;
 use crate::project;
 use clap::Args;
 use film_gate::{GateOptions, profile_by_name};
@@ -14,34 +16,8 @@ use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------- helpers
 
-/// Removes a render plan's scratch filtergraph when the command is done.
-///
-/// `run` reports on the render through the gate, and every step in between can
-/// fail, so cleanup at the end of the function would be cleanup that only
-/// happens when nothing went wrong. A guard makes the file's lifetime the
-/// block's, which is the same hand-rolled pattern the test helpers use.
-struct ScriptGuard(Option<PathBuf>);
-
-impl ScriptGuard {
-    /// Takes the path rather than a plan: a completed render reports one, but a
-    /// multi-pass render has already removed its own per-pass filtergraphs by
-    /// the time it reports, and the guard's job is only to catch the paths that
-    /// are still there.
-    fn new(p: &std::path::Path) -> Self {
-        Self(Some(p.to_path_buf()))
-    }
-}
-
-impl Drop for ScriptGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-}
-
 /// Parse a time in whichever frame rate this field is counted in.
-fn t(raw: &str, fps: Fps, what: &str) -> Result<Frame, CliError> {
+pub(crate) fn t(raw: &str, fps: Fps, what: &str) -> Result<Frame, CliError> {
     film_ir::parse_time(raw, fps).map_err(|e| {
         CliError::Usage(format!(
             "could not read {what} `{raw}`: {e}\n\
@@ -149,16 +125,6 @@ pub struct SchemaArgs {
 pub struct DiffArgs {
     a: PathBuf,
     b: PathBuf,
-}
-
-#[derive(Args)]
-pub struct OutputArgs {
-    /// Rendered file path.
-    #[arg(long)]
-    output: Option<PathBuf>,
-    /// Compile but do not run.
-    #[arg(long)]
-    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -813,6 +779,11 @@ fn merge_into(target: &mut serde_json::Value, patch: &serde_json::Value) -> Resu
 }
 
 /// check -> plan -> render -> gate.
+///
+/// The four steps are unchanged; what is behind them is not. `run` compiles the
+/// film with [`plan_report::compile`] (the same call `--plan-only` makes), asks
+/// [`film_exec::render_to_file`] for the whole delivery range, and hands the
+/// result to the gates.
 pub fn run(a: &RunArgs, fallback: &Path, out: &Out) -> Result<(), CliError> {
     let ir = a.ir.clone().unwrap_or_else(|| fallback.to_path_buf());
     let film = load_strict(&ir)?;
@@ -833,39 +804,65 @@ pub fn run(a: &RunArgs, fallback: &Path, out: &Out) -> Result<(), CliError> {
         return Err(e);
     }
 
-    let workdir = project::workdir(&root);
-    let plan = film_render::plan(&film, &root, &dest, &workdir)?;
-
+    let plan = plan_report::compile(&film)?;
     if a.plan_only {
         out.ok(
             format!(
-                "{} frame(s), {:.2}s — not rendered (--plan-only)\n{}",
-                plan.total_frames.0,
-                plan.duration_secs,
-                plan.command_line()
+                "{}\nnot rendered (--plan-only)",
+                plan_report::plan_summary(&plan)
             ),
-            json!({"ok": true, "phase": "plan", "rendered": false, "plan": plan.to_json()}),
+            json!({
+                "ok": true,
+                "phase": "plan",
+                "rendered": false,
+                "ir": ir.display().to_string(),
+                "plan": plan_report::plan_json(&film, &plan),
+            }),
         );
-        plan.remove_script();
         return Ok(());
     }
 
-    // The scratch filtergraph is only needed while the plan is being shown;
-    // `render` below writes its own for the ffmpeg it is about to start.
-    plan.remove_script();
-    let done = film_render::render(&film, &root, &dest, &workdir)?;
-    let _script = ScriptGuard::new(&done.filter_script);
+    let view = cmd_view(&film, &plan, film_exec::Scale::FULL);
+    let spec = encode_spec(&film, &view);
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let done = film_exec::render::render_to_file(
+        &plan,
+        &root,
+        view,
+        plan.delivery_range(),
+        &dest,
+        &spec,
+        film_exec::DecodeConfig::default(),
+    )?;
+
+    let mut rendered = json!({
+        "ok": true,
+        "phase": "render",
+        "ir": ir.display().to_string(),
+        "output": dest.display().to_string(),
+        "total_frames": done.frames,
+        "window": done.window,
+        "view": done.view,
+        "bytes": done.bytes,
+        "decoders_opened": done.decoders_opened,
+        "audio": done.audio,
+        "notes": plan.notes,
+    });
 
     if a.skip_gate {
-        out.ok(
-            format!(
-                "rendered {} — {} frames (gates skipped)",
-                dest.display(),
-                done.total_frames.0
-            ),
-            json!({"ok": true, "phase": "render", "output": dest.display().to_string(),
-                   "total_frames": done.total_frames.0, "gated": false, "warnings": done.warnings}),
+        let mut text = format!(
+            "rendered {} — {} frames, {} byte(s)",
+            dest.display(),
+            done.frames,
+            done.bytes
         );
+        text.push_str("\ngates skipped (`--skip-gate`); run `film-lang gate --output` for them");
+        rendered["gated"] = json!(false);
+        out.ok(text, rendered);
         return Ok(());
     }
 
@@ -904,9 +901,17 @@ pub fn run(a: &RunArgs, fallback: &Path, out: &Out) -> Result<(), CliError> {
 
     let g = film_gate::run(&film, &dest, &opts)?;
     let mut payload = g.to_json();
+    // The render's own numbers first, then the gate's verdict on top: the
+    // merged payload answers "what was rendered, and what did the gates say
+    // about it", and `phase` belongs to the verdict because the verdict is what
+    // the exit code is about.
+    for (key, value) in rendered.as_object().expect("an object") {
+        payload[key.as_str()] = value.clone();
+    }
     payload["phase"] = json!("gate");
     payload["output"] = json!(dest.display().to_string());
-    payload["total_frames"] = json!(done.total_frames.0);
+    payload["total_frames"] = json!(done.frames);
+    payload["gated"] = json!(true);
 
     if g.passed() {
         out.ok(g.render(), payload);
@@ -919,6 +924,42 @@ pub fn run(a: &RunArgs, fallback: &Path, out: &Out) -> Result<(), CliError> {
         out.verdict(g.render(), payload, &e);
         Err(e)
     }
+}
+
+/// How a view is encoded, as the document says.
+///
+/// The size comes from the **view**, not from `meta`: a preview at `1/2` is a
+/// smaller file of the same film, and an encoder handed the delivery size would
+/// either refuse the stream or pad it. The rate is the document's
+/// `output.fps`, which is the number the `av_drift` gate also measures with.
+pub(crate) fn encode_spec(film: &film_ir::Film, view: &film_exec::View) -> film_exec::EncodeSpec {
+    let out = &film.output;
+    let mut spec = film_exec::EncodeSpec::new(view.width, view.height, out.fps);
+    spec.encoder = out.encoder.clone();
+    spec.video_codec = out.video_codec.clone();
+    spec.crf = out.crf;
+    spec.container = out.container.clone();
+    spec.audio_codec = Some(out.audio_codec.clone());
+    spec.audio_bitrate = out.audio_bitrate.clone();
+    spec
+}
+
+/// The picture size a view is rendered at.
+///
+/// **`output.width` / `output.height`, not `meta`'s**, because SPEC C2 makes the
+/// IR the only contract and a document is allowed to deliver at a different size
+/// from the one it composes at. The working space is the plan's, so a view is
+/// never free to restate it (SPEC §3).
+///
+/// `Scale::FULL` is a delivery; `1/4` is a contact sheet of the same film, and
+/// the two differ in nothing but this number.
+pub(crate) fn cmd_view(
+    film: &film_ir::Film,
+    plan: &film_exec::Plan,
+    scale: film_exec::Scale,
+) -> film_exec::View {
+    let canvas = film_exec::numeric::canvas(film.output.width, film.output.height);
+    film_exec::View::scaled(canvas, scale, plan.working)
 }
 
 /// Load with a parse error that is actually useful to whoever wrote the file.
@@ -2050,12 +2091,28 @@ pub fn audio(a: &AudioCmd, path: &Path, out: &Out) -> Result<(), CliError> {
 
 #[derive(clap::Subcommand)]
 pub enum LookCmd {
-    /// A labelled contact sheet — the way an agent looks at a reel.
+    /// A labelled contact sheet of a *source file*, by asset id.
     Sheet(SheetArgs),
-    /// A single frame at a timecode.
+    /// A single source frame at a timecode, by asset id.
     Frame(FrameArgs),
-    /// A dense filmstrip across a time range, for checking a cut.
+    /// A dense filmstrip across a source range, by asset id.
     Strip(StripArgs),
+
+    // ---- the timeline, which is what an agent has actually cut.
+    /// A contact sheet of the timeline over a range.
+    ///
+    /// The same frames the delivery uses, sampled and scaled — not a render of
+    /// the film first. `--from` / `--to` default to the whole film.
+    Storyboard(preview::StoryboardArgs),
+    /// Three frames around one edit, for judging whether the cut lands.
+    Cut(preview::CutArgs),
+    /// A low-resolution, watchable file of a range.
+    ///
+    /// Reports `frame_origin`: the file starts there, not at zero.
+    Draft(preview::DraftArgs),
+    /// The timeline as data — cuts, durations, caption windows, no pixels.
+    Timeline(preview::TimelineArgs),
+
     /// Silent stretches in a source clip.
     Silence(SilenceArgs),
     /// Integrated loudness of a source clip.
@@ -2264,58 +2321,30 @@ pub fn look(a: &LookCmd, path: &Path, root: &Path, out: &Out) -> Result<(), CliE
                 json!({"id": id, "integrated_lufs": l}),
             );
         }
+
+        // ---- the timeline forms. Compiled once, lazily: only these four need a
+        // plan, and a film whose plan will not compile says so in these terms.
+        LookCmd::Storyboard(a) => {
+            let plan = plan_report::compile(&f)?;
+            preview::storyboard(a, &f, &plan, root, out)?;
+        }
+        LookCmd::Cut(a) => {
+            let plan = plan_report::compile(&f)?;
+            preview::cut(a, &f, &plan, root, out)?;
+        }
+        LookCmd::Draft(a) => {
+            let plan = plan_report::compile(&f)?;
+            preview::draft(a, &f, &plan, root, out)?;
+        }
+        LookCmd::Timeline(a) => {
+            let plan = plan_report::compile(&f)?;
+            preview::timeline(a, &f, &plan, out)?;
+        }
     }
     Ok(())
 }
 
 // ---------------------------------------------------------------- output
-
-pub fn plan(a: &OutputArgs, path: &Path, root: &Path, out: &Out) -> Result<(), CliError> {
-    let f = project::load(path)?;
-    let dest = a.output.clone().unwrap_or_else(|| default_out("final.mp4"));
-    let p = film_render::plan(&f, root, &dest, &project::workdir(root))?;
-    let _script = ScriptGuard::new(&p.filter_script);
-    out.ok(
-        format!(
-            "{} frame(s), {:.2}s\n{}",
-            p.total_frames.0,
-            p.duration_secs,
-            p.command_line()
-        ),
-        p.to_json(),
-    );
-    Ok(())
-}
-
-pub fn render(a: &OutputArgs, path: &Path, root: &Path, out: &Out) -> Result<(), CliError> {
-    let f = project::load(path)?;
-    let dest = a.output.clone().unwrap_or_else(|| default_out("final.mp4"));
-    if a.dry_run {
-        return plan(a, path, root, out);
-    }
-    let p = film_render::render(&f, root, &dest, &project::workdir(root))?;
-    let _script = ScriptGuard::new(&p.filter_script);
-    out.ok(
-        format!(
-            "rendered {} — {} frames ({:.2}s) in {} pass(es)\nnext: film-lang gate --output {}",
-            dest.display(),
-            p.total_frames.0,
-            p.duration_secs,
-            p.passes,
-            dest.display()
-        ),
-        json!({
-            "ok": true,
-            "output": dest.display().to_string(),
-            "total_frames": p.total_frames.0,
-            "duration_secs": p.duration_secs,
-            "passes": p.passes,
-            "max_filter_chains": p.max_chains,
-            "warnings": p.warnings,
-        }),
-    );
-    Ok(())
-}
 
 pub fn gate(a: &GateArgs, path: &Path, out: &Out) -> Result<(), CliError> {
     let f = project::load(path)?;

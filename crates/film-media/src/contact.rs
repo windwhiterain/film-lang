@@ -14,7 +14,11 @@ use std::path::{Path, PathBuf};
 
 /// Cap on cells in one sheet. Past this the PNG is unreadable and useless,
 /// which defeats the purpose of making it readable in the first place.
-const MAX_CELLS: usize = 200;
+///
+/// Public because a **timeline** sheet obeys the same limit and must not carry a
+/// second, drifting copy of it: an agent that can read 24 cells cannot read 400,
+/// and the limit is about the reader, not about the file.
+pub const MAX_CELLS: usize = 200;
 
 fn default_label_font() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("FILM_LANG_FONT") {

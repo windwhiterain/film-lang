@@ -88,21 +88,115 @@ impl std::fmt::Display for CliError {
     }
 }
 
-impl From<film_render::RenderError> for CliError {
-    fn from(e: film_render::RenderError) -> CliError {
-        match &e {
-            film_render::RenderError::Invalid(_) => CliError::Rejected(e.to_string()),
-            film_render::RenderError::NoVideoTrack
-            | film_render::RenderError::UnknownAsset(_)
-            | film_render::RenderError::Unimplemented(_) => CliError::Usage(e.to_string()),
-            _ => CliError::External(e.to_string()),
-        }
-    }
-}
-
 impl From<film_media::MediaError> for CliError {
     fn from(e: film_media::MediaError) -> CliError {
         CliError::External(e.to_string())
+    }
+}
+
+/// `film_exec::ExecError` -> an exit code and an exit code's meaning.
+///
+/// Three rows, and the line between them is **who can act on it**:
+///
+/// | exit | meaning | variants |
+/// |---|---|---|
+/// | 2 usage | the request named something that cannot be a number | `BadScale` |
+/// | 1 rejected | the film as written cannot be rendered | the document and its media |
+/// | 3 external | a tool or a file got in the way | `ToolMissing`, `ToolFailed`, `Io` |
+///
+/// `UnknownAsset` is in the second row, not the first, which is where the old
+/// `RenderError` mapping put it: it names a clip **in the document**, and a
+/// document that will not render is a result — `film-lang check` reports the
+/// same class of problem at exit 1. A mistyped asset id on `film-lang look` is
+/// still usage, because there the id came from the command line and the CLI
+/// refuses it before any of this runs.
+///
+/// The advice is one line each and only where an action exists. A refusal
+/// without a next step is half a message.
+fn exec_verdict(e: &film_exec::ExecError) -> (i32, Option<&'static str>) {
+    use film_exec::ExecError::{
+        BadScale, Io, NoVideoTrack, SequenceProblem, SourceTooShort, ToolFailed, ToolMissing,
+        Unimplemented, UnknownAsset,
+    };
+    match e {
+        // ---- external: ffmpeg, or the filesystem, is what failed.
+        ToolMissing(_) => (
+            exit::EXTERNAL,
+            Some(
+                "install ffmpeg, or point FILM_LANG_FFMPEG at it; `film-lang doctor` reports what this machine has",
+            ),
+        ),
+        ToolFailed { .. } => (
+            exit::EXTERNAL,
+            Some(
+                "the diagnostics above are ffmpeg's own; `film-lang doctor` says whether it can run at all",
+            ),
+        ),
+        // A pipe ffmpeg closed early, a path that is not there. Never advice
+        // about the film: the document said nothing wrong, and a suggestion that
+        // blames it sends the reader to edit a file that does not need editing.
+        Io(_) => (exit::EXTERNAL, None),
+
+        // ---- usage: a number this tool was asked to compute is not a number.
+        // `Scale::new` is the only place this is raised, and the CLI only calls it
+        // for `--scale`, so this is a mistyped argument and nothing else.
+        BadScale { .. } => (
+            exit::USAGE,
+            Some("a scale is a positive rational: `1/2`, `1/4`, `1/6`"),
+        ),
+
+        // ---- rejected: the film, or the media it names, will not render.
+        UnknownAsset { .. } => (
+            exit::REJECTED,
+            Some(
+                "register it with `film-lang asset add <file> --id <asset>`, or point the clip at an asset that exists",
+            ),
+        ),
+        NoVideoTrack => (
+            exit::REJECTED,
+            Some("every video track is muted or empty; put a clip on an unmuted video track"),
+        ),
+        SequenceProblem { .. } => (
+            exit::REJECTED,
+            Some(
+                "the files on disk are not the sequence the IR names; re-add the asset with `--sequence`",
+            ),
+        ),
+        SourceTooShort { .. } => (
+            exit::REJECTED,
+            Some(
+                "the source is shorter than the clip's out-point; lower `src_out` or re-add the asset",
+            ),
+        ),
+        Unimplemented { .. } => (
+            exit::REJECTED,
+            Some("the plan's `notes` list what this phase does not do"),
+        ),
+
+        // Every remaining variant is about the film as written: a speed that is
+        // not positive, a clip that ends past the ledger, a transition with
+        // nothing to transition from, an audio bed the mix cannot accept.
+        _ => (
+            exit::REJECTED,
+            Some(
+                "the film as written cannot be rendered; `film-lang check` reports the structural ones before a render is attempted",
+            ),
+        ),
+    }
+}
+
+impl From<film_exec::ExecError> for CliError {
+    fn from(e: film_exec::ExecError) -> CliError {
+        let (code, advice) = exec_verdict(&e);
+        let message = match advice {
+            Some(advice) => format!("{e}\n  {advice}"),
+            None => e.to_string(),
+        };
+        match code {
+            exit::USAGE => CliError::Usage(message),
+            exit::REJECTED => CliError::Rejected(message),
+            _ => CliError::External(message),
+        }
     }
 }
 

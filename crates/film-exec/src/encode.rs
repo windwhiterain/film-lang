@@ -64,6 +64,16 @@ pub struct EncodeSpec {
     /// file descriptor on Windows, so a second pipe would mean a temp file
     /// anyway — with less code and an honest name.
     pub audio: Option<AudioInput>,
+    /// The audio codec the deliverable asks for, or `None` to take the one the
+    /// container can hold.
+    ///
+    /// The document decides (SPEC C2). `None` is the fallback for a caller that
+    /// has no document in hand, and the fallback is a *post-encode* failure if it
+    /// is ever wrong: ffmpeg accepts `aac` into an `mp4` and refuses it into a
+    /// `mkv` with a container-support error, which is a confusing way to learn a
+    /// codec list.
+    pub audio_codec: Option<String>,
+    pub audio_bitrate: String,
 }
 
 /// A mixdown, finished, waiting to be muxed.
@@ -76,12 +86,18 @@ pub struct AudioInput {
 }
 
 impl AudioInput {
-    pub fn new(path: PathBuf, format: crate::audio::AudioFormat, codec: &str) -> AudioInput {
+    /// A mixdown with the codec and bitrate the deliverable asked for.
+    pub fn new(
+        path: PathBuf,
+        format: crate::audio::AudioFormat,
+        codec: String,
+        bitrate: String,
+    ) -> AudioInput {
         AudioInput {
             path,
             format,
-            codec: codec.to_string(),
-            bitrate: "192k".to_string(),
+            codec,
+            bitrate,
         }
     }
 }
@@ -100,6 +116,8 @@ impl EncodeSpec {
             matrix: ColourMatrix::Bt709,
             range: ColourRange::Full,
             audio: None,
+            audio_codec: None,
+            audio_bitrate: "192k".to_string(),
         }
     }
 

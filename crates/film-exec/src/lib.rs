@@ -64,6 +64,7 @@
 //! | [`captions`] | a caption track as cues and an ASS document |
 //! | [`captions::rasteriser`] | that document as pixels: libass, one overlay per frame |
 //! | [`render`] | the pull loop |
+//! | [`preview`] | contact sheets and drafts: the same frames, fewer of them |
 //! | [`audio`] | the whole sound path in the f64 sample domain, before encoding |
 //! | [`colour`] | what a colour is: working space, matrix, range, siting, resampling |
 //! | [`numeric`] | which number each frame gets: canvas, rounding, timebase, tempo staging |
@@ -139,6 +140,7 @@ pub mod grade;
 pub mod ledger;
 pub mod numeric;
 pub mod plan;
+pub mod preview;
 pub mod property;
 pub mod render;
 pub mod schedule;
@@ -236,6 +238,28 @@ pub enum ExecError {
 
     #[error("no usable video track: every video track is muted or empty")]
     NoVideoTrack,
+
+    // --------------------------------------------------------------- preview
+    /// A window with no frames in it.
+    ///
+    /// Its own variant because it is the one preview mistake that looks like
+    /// success: a sheet of zero cells tiles into a valid, blank, completely
+    /// uninformative PNG. A range that starts at or after the film ends is
+    /// refused by name instead.
+    #[error("the range {}..{} has no frames in it: it does not meet the film", .start.0, .end.0)]
+    EmptyWindow { start: Frame, end: Frame },
+
+    /// A sheet was asked to label its cells and this machine has no font.
+    ///
+    /// Separate from [`ExecError::ToolMissing`] because the tool *is* there: it
+    /// is the label, the thing that makes a cell citable, that cannot be drawn.
+    /// A sheet without labels is still a sheet (`--no-label`), so this names the
+    /// way out rather than failing the render.
+    #[error(
+        "a labelled sheet needs a font and none was found (FILM_LANG_FONT={env}); point \
+         FILM_LANG_FONT at a .ttf/.otf, or ask for an unlabelled sheet"
+    )]
+    NoLabelFont { env: String },
 
     // ------------------------------------------------------------- captions
     /// The caption rasteriser drew fewer frames than the window needs.

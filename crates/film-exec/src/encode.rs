@@ -27,7 +27,7 @@
 //! so this is pinned rather than intended.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 
 use film_ir::Fps;
@@ -55,6 +55,35 @@ pub struct EncodeSpec {
     /// rather than about any source.
     pub matrix: ColourMatrix,
     pub range: ColourRange,
+    /// A finished mixdown to mux alongside the picture, or `None` for a file
+    /// with no audio stream.
+    ///
+    /// **A file, not a second pipe.** SPEC C16 is about where the *arithmetic*
+    /// happens, and it happens in `crate::audio` before ffmpeg is started; what
+    /// is left here is a mux. `std::process` cannot hand a child an arbitrary
+    /// file descriptor on Windows, so a second pipe would mean a temp file
+    /// anyway — with less code and an honest name.
+    pub audio: Option<AudioInput>,
+}
+
+/// A mixdown, finished, waiting to be muxed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioInput {
+    pub path: PathBuf,
+    pub format: crate::audio::AudioFormat,
+    pub codec: String,
+    pub bitrate: String,
+}
+
+impl AudioInput {
+    pub fn new(path: PathBuf, format: crate::audio::AudioFormat, codec: &str) -> AudioInput {
+        AudioInput {
+            path,
+            format,
+            codec: codec.to_string(),
+            bitrate: "192k".to_string(),
+        }
+    }
 }
 
 impl EncodeSpec {
@@ -70,6 +99,7 @@ impl EncodeSpec {
             container: "mp4".to_string(),
             matrix: ColourMatrix::Bt709,
             range: ColourRange::Full,
+            audio: None,
         }
     }
 
@@ -102,9 +132,10 @@ pub struct Encoder {
 impl Encoder {
     /// Start encoding into `out`.
     ///
-    /// Phase 2 is video-only and `-an` is unconditional: there is no audio to lose
-    /// yet, and the file carries no audio stream. `Plan::notes` says so out loud so
-    /// nobody has to discover it by probing the output.
+    /// `-an` is used only when the spec names no mixdown. With one, the audio is
+    /// a second, already-finished input and is muxed rather than filtered —
+    /// which is C16's whole sentence: the arithmetic is already done, so there
+    /// is nothing left for ffmpeg to decide.
     pub fn open(out: &Path, spec: &EncodeSpec) -> Result<Encoder, ExecError> {
         let args = encode_args(out, spec);
         let exe = tool_path("ffmpeg")?;
@@ -208,6 +239,10 @@ pub fn encode_args(out: &Path, spec: &EncodeSpec) -> Vec<String> {
         "-loglevel".into(),
         "error".into(),
         "-y".into(),
+    ];
+    // Input 0 is the video pipe, always, so the `-map` below never has to know
+    // whether a mixdown exists. The audio, when there is one, is input 1.
+    args.extend([
         "-f".into(),
         "rawvideo".into(),
         "-pix_fmt".into(),
@@ -218,10 +253,39 @@ pub fn encode_args(out: &Path, spec: &EncodeSpec) -> Vec<String> {
         spec.fps.to_string(),
         "-i".into(),
         "pipe:0".into(),
-        "-an".into(),
-        "-vf".into(),
-        output_filter(spec),
-    ];
+    ]);
+    if let Some(audio) = &spec.audio {
+        // The second input's format is named rather than inferred, for the same
+        // reason the decode boundary names the matrix: a demuxer told nothing
+        // picks a rate, and a mixdown read at the wrong rate is wrong in a way
+        // no gate reports.
+        args.extend([
+            "-f".into(),
+            "f32le".into(),
+            "-ar".into(),
+            audio.format.sample_rate.to_string(),
+            "-ac".into(),
+            audio.format.ac_argument(),
+            "-i".into(),
+            audio.path.display().to_string(),
+        ]);
+    }
+    match &spec.audio {
+        // Explicit, because with two inputs ffmpeg's own stream selection
+        // would pick the "best" video stream and could take the audio from the
+        // wrong input.
+        Some(_) => {
+            args.push("-map".into());
+            args.push("0:v:0".into());
+            args.push("-map".into());
+            args.push("1:a:0".into());
+        }
+        None => {
+            args.push("-an".into());
+        }
+    }
+    args.push("-vf".into());
+    args.push(output_filter(spec));
     match &spec.encoder {
         Some(enc) => {
             args.push("-c:v".into());
@@ -236,11 +300,21 @@ pub fn encode_args(out: &Path, spec: &EncodeSpec) -> Vec<String> {
     args.push(spec.crf.to_string());
     args.push("-r".into());
     args.push(spec.fps.to_string());
+    if let Some(audio) = &spec.audio {
+        args.push("-c:a".into());
+        args.push(audio.codec.clone());
+        args.push("-b:a".into());
+        args.push(audio.bitrate.clone());
+    }
     // Bit-exact (SPEC C3): no creation time, no encoder tag.
     args.push("-fflags".into());
     args.push("+bitexact".into());
     args.push("-flags:v".into());
     args.push("+bitexact".into());
+    if spec.audio.is_some() {
+        args.push("-flags:a".into());
+        args.push("+bitexact".into());
+    }
     args.push("-map_metadata".into());
     args.push("-1".into());
     args.push(out.display().to_string());

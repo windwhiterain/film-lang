@@ -121,6 +121,7 @@ use crate::ledger::MAX_CLIP_FRAMES;
 
 pub mod audio;
 pub mod blend;
+pub mod captions;
 pub mod colour;
 pub mod decode;
 pub mod encode;
@@ -132,6 +133,7 @@ pub mod plan;
 pub mod property;
 pub mod render;
 pub mod schedule;
+pub mod sequence;
 
 pub use audio::{AudioFormat, Bed, GainCurve, Samples};
 pub use blend::{BlendMode, Join, JoinKind, Paint};
@@ -328,6 +330,41 @@ pub enum ExecError {
     BadAudioRange {
         from_secs: f64,
         to_secs: Option<f64>,
+    },
+
+    // ------------------------------------------------- frame sequences (C11)    /// A frame sequence the files on disk do not support.
+    ///
+    /// Its own variant because every one of these is a case where ffmpeg exits 0
+    /// and writes a valid, wrong file: a pattern matching nothing renders empty,
+    /// and a hole in the numbering renders short. C11 makes frame-sequence
+    /// completeness film-lang's job, and this is that job refusing rather than
+    /// reporting — see [`crate::sequence`].
+    #[error("frame sequence `{asset}` (`{pattern}`): {problem}")]
+    SequenceProblem {
+        asset: String,
+        pattern: String,
+        problem: String,
+    },
+
+    // ----------------------------------------------------------------- audio
+    /// An audio filter on a clip that contributes no audio.
+    ///
+    /// **Not** `Unimplemented`: `Volume` and `AudioFade` are both implemented,
+    /// and on every clip that has audio they become the bed's gain curve. This
+    /// is the other case — a video-track clip, where there is no bed for the
+    /// filter to act on. It is its own variant because a film that carries one
+    /// compiles, renders, and produces a file whose audio ignores what the
+    /// document asked for, which is the silent degradation SPEC lists among the
+    /// old renderer's defects. Refusing names the clip and the track, so the
+    /// fix is a move from one track to the other.
+    #[error(
+        "clip `{clip}` on track `{track}` carries {filter}, and a `{track}` clip contributes \
+         no audio to mix. Put the filter on a clip on an `Audio` track"
+    )]
+    AudioFilterWithoutAudio {
+        clip: String,
+        track: String,
+        filter: String,
     },
 }
 

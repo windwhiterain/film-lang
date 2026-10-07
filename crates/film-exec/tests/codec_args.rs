@@ -105,6 +105,7 @@ fn the_range_option_reaches_swscale_rather_than_being_decor() {
             160,
             120,
             &DecodeConfig::default(),
+            None,
         );
         let at = args
             .iter()
@@ -201,7 +202,14 @@ fn a_seek_position_is_derived_from_the_exact_rational_rate() {
 #[test]
 fn a_decode_of_frame_zero_asks_for_no_seek_at_all() {
     let plan = one_layer_plan((64, 64), "24");
-    let args = decode_args(&plan.layers[0], Frame(0), 64, 64, &DecodeConfig::default());
+    let args = decode_args(
+        &plan.layers[0],
+        Frame(0),
+        64,
+        64,
+        &DecodeConfig::default(),
+        None,
+    );
     assert!(
         !args.iter().any(|a| a == "-ss"),
         "a decode that starts at the head must not seek: {args:?}"
@@ -220,7 +228,14 @@ fn a_decode_of_frame_zero_asks_for_no_seek_at_all() {
 fn a_late_seek_is_asked_for_at_the_first_frame_the_window_needs() {
     // The pull design's other half: a preview of [a, b) must not decode 0..a.
     let plan = one_layer_plan((64, 64), "24");
-    let args = decode_args(&plan.layers[0], Frame(37), 64, 64, &DecodeConfig::default());
+    let args = decode_args(
+        &plan.layers[0],
+        Frame(37),
+        64,
+        64,
+        &DecodeConfig::default(),
+        None,
+    );
     let at = args.iter().position(|a| a == "-ss").expect("a seek");
     assert_eq!(args[at + 1], "1.541667", "37 frames at 24fps");
     let input = args.iter().position(|a| a == "-i").expect("an input");

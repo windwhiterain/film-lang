@@ -396,6 +396,7 @@ fn a_decoder_seeks_to_the_exact_frame_it_is_asked_for() {
         CANVAS.1,
         &DecodeConfig::default(),
         "c1",
+        None,
     )
     .expect("a decoder at the head");
     let from_seek = film_exec::Decoder::open(
@@ -406,6 +407,7 @@ fn a_decoder_seeks_to_the_exact_frame_it_is_asked_for() {
         CANVAS.1,
         &DecodeConfig::default(),
         "c1",
+        None,
     )
     .expect("a decoder at frame 37");
 

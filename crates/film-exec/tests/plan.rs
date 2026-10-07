@@ -256,7 +256,12 @@ fn a_clip_filter_is_resolved_into_the_plan_rather_than_dropped() {
 }
 
 #[test]
-fn a_caption_track_is_an_error_rather_than_an_invisible_layer() {
+fn a_caption_track_becomes_cues_rather_than_being_dropped() {
+    // This test used to assert the opposite, pinning the refusal that said
+    // "captions are Phase 6". It now pins the thing the refusal stood in for:
+    // a caption track is not silently ignored. A cue list is a stronger
+    // statement than a note, because a note can be ignored and a missing cue
+    // cannot be read as present.
     let mut c = clip("cap", "a", 0, 24, 0);
     c.asset = String::new();
     c.caption = Some(film_ir::CaptionBody {
@@ -272,17 +277,36 @@ fn a_caption_track_is_an_error_rather_than_an_invisible_layer() {
         fps24(),
         vec![track("T1", TrackKind::Caption, vec![c])],
     );
-    let error = match Plan::compile(&film) {
-        Ok(_) => panic!("a caption track must not be dropped silently"),
-        Err(e) => e,
-    };
-    assert!(error.to_string().contains("Phase 6"), "{error}");
+    let plan = Plan::compile(&film).expect("a caption track compiles into cues");
+    assert_eq!(
+        plan.captions.len(),
+        1,
+        "the track is kept: {:?}",
+        plan.captions
+    );
+    assert_eq!(plan.captions[0].track_id, "T1");
+    assert_eq!(plan.captions[0].cues.len(), 1);
+    assert_eq!(plan.captions[0].cues[0].text, "hello");
+    assert_eq!(plan.captions[0].cues[0].at, Frame(0));
+    assert_eq!(plan.captions[0].cues[0].len, Frame(24));
+    // A caption is not a picture: no layer, and the film's length is still the
+    // picture's. A caption that extended the timeline would desynchronise every
+    // quality gate that reads the file.
+    assert!(plan.layers.is_empty(), "a caption is not a layer");
+    assert!(
+        plan.notes.iter().any(|n| n.contains("caption track")),
+        "and the plan still says what it drew: {:?}",
+        plan.notes
+    );
 }
 
 #[test]
-fn audio_is_reported_rather_than_silently_missing() {
-    // The output of this phase has no audio stream. The plan says so, so a caller
-    // can print it instead of letting somebody find out by probing the file.
+fn audio_becomes_beds_rather_than_a_note_saying_it_was_ignored() {
+    // This test used to assert that the plan *reports* the audio track as
+    // unmixed, which was true while the mix did not exist. It now pins the
+    // stronger property: the beds are in the plan, so the mix has something to
+    // sum and an agent auditing `--plan-only` can see every bed before a
+    // subprocess starts.
     let film = film_one_asset(
         "audio",
         fps24(),
@@ -297,11 +321,22 @@ fn audio_is_reported_rather_than_silently_missing() {
     );
     let plan = Plan::compile(&film).expect("an audio track is not an error");
     assert_eq!(plan.layers.len(), 1, "only the video track becomes a layer");
+    assert_eq!(plan.beds.len(), 1, "the audio track becomes a bed");
+    assert_eq!(plan.beds[0].clip_id, "a1");
+    assert_eq!(plan.beds[0].track_id, "A1");
+    assert_eq!(plan.beds[0].at, Frame(0));
+    assert_eq!(plan.beds[0].len, Frame(24));
     assert!(
-        plan.notes
+        !plan
+            .notes
             .iter()
-            .any(|n| n.contains("Phase 5") && n.contains("A1")),
-        "the audio track must be named in the notes: {:?}",
+            .any(|n| n.contains("is not mixed") || n.contains("Phase 5")),
+        "the old note is gone: {:?}",
+        plan.notes
+    );
+    assert!(
+        plan.notes.iter().any(|n| n.contains("1 audio bed(s)")),
+        "and the plan says what it will mix: {:?}",
         plan.notes
     );
 }

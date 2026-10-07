@@ -162,13 +162,7 @@ fn resolve_bed(
     // is `round(len / rate)` samples and is derived from the input, never
     // accumulated, which is why a stretched bed has zero measured drift against
     // the frame grid where the old chained `atempo` drifted 11 ms.
-    let rate = match &bed.speed {
-        crate::plan::SpeedSpec::Constant { num } => *num as f64 / crate::ledger::SPEED_DEN as f64,
-        // A speed curve has no single rate; the ledger already decided this
-        // clip's length from it, so the bed is placed by the ledger's own
-        // arithmetic and the audio follows at whatever length the source gives.
-        crate::plan::SpeedSpec::Curve(_) => 1.0,
-    };
+    let rate = bed_rate(bed)?;
     if (rate - 1.0).abs() > f64::EPSILON {
         samples = stretch(&samples, rate).map_err(|e| e.in_clip(&bed.clip_id))?;
     }
@@ -212,4 +206,34 @@ fn resolve_bed(
         samples,
         gain: GainCurve::unity(),
     })
+}
+
+/// The one rate this bed is stretched by.
+///
+/// **A speed curve is refused, not approximated.** `stretch` takes a single
+/// multiplier, and a curve is a rate that moves per frame. Substituting `1.0`
+/// would place a speed-ramped clip's *original* audio under a time-compressed
+/// picture: the whole bed is the wrong length, the film drifts from there on,
+/// and nothing reports it — the exact failure class SPEC §8 is a list of.
+///
+/// `SpeedSpec::from_clip` folds a curve whose keys all carry the same value into
+/// a `Constant` first, so only a genuinely varying one reaches this refusal and
+/// the refusal is narrow.
+fn bed_rate(bed: &AudioBed) -> Result<f64, ExecError> {
+    match &bed.speed {
+        crate::plan::SpeedSpec::Constant { num } => {
+            Ok(*num as f64 / crate::ledger::SPEED_DEN as f64)
+        }
+        crate::plan::SpeedSpec::Curve(_) => Err(ExecError::Unimplemented {
+            what: "audio for a clip whose speed varies over time",
+            phase: "the mixer stretches at one rate; a speed curve needs one rate per frame",
+            detail: format!(
+                "clip `{}`: its picture is retimed exactly, but `stretch` takes a single \
+                 multiplier and there is no per-frame rate yet. Rendering the bed \
+                 unstretched would play the original audio under a time-compressed \
+                 picture and drift for the rest of the film",
+                bed.clip_id
+            ),
+        }),
+    }
 }

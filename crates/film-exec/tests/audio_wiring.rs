@@ -390,6 +390,77 @@ fn a_silent_film_normalises_to_nothing_rather_than_to_nan() {
 }
 
 #[test]
+fn a_speed_curved_bed_is_refused_rather_than_played_unchanged() {
+    // The one thing the mixer does not do. `stretch` takes a single rate, and a
+    // speed curve is a rate that moves per frame. Substituting 1.0 would put the
+    // clip's *original* audio under a time-compressed picture: the whole bed is
+    // the wrong length and the film drifts for the rest of its length, with
+    // nothing reporting it. `SpeedSpec::from_clip` folds a constant curve to a
+    // constant first, so the refusal is narrow.
+    //
+    // The source is a **real file**. The first version of this test pointed at a
+    // path that did not exist, so `expect_error` was satisfied by the decode
+    // failure and the assertion on the message passed for the wrong reason --
+    // turning the refusal into a silent 1.0 did not make the test fail. Assert
+    // on the *variant*, not on the presence of an error.
+    let Some(_) = support::require_ffmpeg() else {
+        return;
+    };
+    let dir = scratch("mixdown-speed-curve");
+    make_click_track(&dir, 24, 120);
+
+    let mut c = clip("a1", "a", 0, 24, 0);
+    c.speed_curve = Some(film_ir::Speed {
+        curve: film_ir::Curve {
+            timebase: film_ir::Timebase::Timeline,
+            interp: film_ir::Interp::Linear,
+            keys: vec![
+                film_ir::KeyValue {
+                    at: Frame(0),
+                    value: 1.0,
+                },
+                film_ir::KeyValue {
+                    at: Frame(23),
+                    value: 2.0,
+                },
+            ],
+        },
+    });
+    let ramped = film_with_audio(&dir, vec![c]);
+    assert!(
+        matches!(ramped.beds[0].speed, film_exec::plan::SpeedSpec::Curve(_)),
+        "a genuinely varying curve is not folded to a constant"
+    );
+
+    // A constant clip off the same source mixes fine, so the file is readable and
+    // the decode is not what refuses.
+    let plain = film_with_audio(&dir, vec![clip("a1", "a", 0, 24, 0)]);
+    mixdown::mixdown(&plain, Frame(0)..Frame(24), format(), &dir, None)
+        .expect("the same source mixes when the speed is constant");
+
+    let err = expect_error(mixdown::mixdown(
+        &ramped,
+        Frame(0)..Frame(24),
+        format(),
+        &dir,
+        None,
+    ));
+    match &err {
+        ExecError::Unimplemented { what, detail, .. } => {
+            assert!(
+                what.contains("speed varies"),
+                "the refusal must name the thing it cannot do: {what}"
+            );
+            assert!(detail.contains("a1"), "and the clip: {detail}");
+        }
+        other => panic!(
+            "expected the speed-curve refusal, got {other:?} -- a decode or mix \
+             failure here means the test is passing for the wrong reason"
+        ),
+    }
+}
+
+#[test]
 fn a_mixdown_reaches_the_output_file_and_the_report_agrees_with_it() {
     // The wiring, end to end: a file with a real audio stream, whose duration is
     // the window's and not the film's.

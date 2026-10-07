@@ -266,36 +266,35 @@ preview.rs  预览四形态
 | `Speed::mean()` 梯形估算,变速镜长度全是近似 | `tests/ledger.rs`(精确整数积分) |
 | `av_drift` 用 `output.fps` 而其余门用 `meta.fps` | 单一时间来源,`src/encode.rs` |
 
-### 8.2 已修
+### 8.2 已修(已合入 `rewrite/frame-compositor`)
 
 | 缺陷 | 强制它的测试 |
 |---|---|
 | W003 缺 `field` | `crates/film-ir/tests/schema_conventions.rs` + `validate.rs` |
 | E033 的 `field` 格式不一致(点分隔 vs 方括号) | 同上 |
-| schema conventions 块手工维护 | `schema_conventions.rs` 从 `Interp::ALL` / `Timebase::ALL` / `Transition::all()` / `Filter::all()` 派生,漏一个变体即编译错误 |
+| schema conventions 块手工维护 | 从 `Interp::ALL` / `Timebase::ALL` / `Transition::all()` / `Filter::all()` 派生,漏一个变体即编译错误 |
+| 区间渲染让门的时间码静默全错 | `crates/film-gate/tests/gate_window.rs`:窗口 `12..60` 在 `frame_origin = Frame(12)` 下报 24,`Frame(0)` 下报 12,**平移量正好等于原点** |
+| `cut_pop` 用时间线帧去 seek 窗口文件 | 同上:窗口起于 36 时,`Frame(36)` 只查 36 与 48,`Frame(0)` 查 35/36/48 |
+| `caption_gate` 报告窗口外的字幕 | 同上:cue `0..24` 在 `frame_origin = Frame(24)` 下不再出现 |
+| `Profile.target_lufs` 是死字段,换 profile 不改响度判定 | `crates/film-gate/tests/loudness_targets.rs`:文档目标与平台目标分别可辨 |
+| 响度门指向不存在的 `--tolerance` | `every_fix_names_a_command_that_exists`;改为 `clip filter <id> --op audio_fade_out --value` |
+| 质量门阈值完全不可配置 | `crates/film-gate/tests/gate_config.rs`;`config.rs` 未知键报错,取值域有限且非负 |
+| 渲染失败与工具缺失在 `stage` 上无法分辨 | 渲染失败带 `stage: "run:render"` |
+| 报告不说自己被什么阈值判过 | `GateLimits` 进 JSON payload |
+| 变速镜的总长没有测试钉住 | `tests/ledger.rs::a_speeding_clip_declares_the_scaled_length_and_the_total_follows_it`(变异验证:改用未缩放长度时,其余 14 条仍绿) |
+| 交付边界不声明输出像素格式 | `tests/codec_args.rs::the_write_boundary_conforms_the_delivery_to_4_2_0`(变异验证:删掉 `format=yuv420p` 时,其余 13 条仍绿) |
+| 静音判定逐床做而非对整条混音 | `tests/audio_mix.rs::the_silence_decision_is_over_the_whole_mix_and_not_over_each_bed` |
+| ASS 文档不声明画布 `PlayResX/Y`,libass 退回 384×288 | `tests/captions.rs::the_document_declares_the_canvas_as_its_play_resolution` |
 
-### 8.3 本轮修,进行中
-
-审计 `film-render` 的 115 个测试时发现、**已补但尚未验证**的缺口(删除旧 crate 时一并带走):
-
-| 缺口 | 搬运为 |
-|---|---|
-| 交付边界不声明输出像素格式(删掉 `format=yuv420p` 全套仍绿) | `tests/codec_args.rs::the_write_boundary_conforms_the_delivery_to_4_2_0` |
-| 全套没有一个测试用 `speed ≠ 1.0` 断言过 `total_frames()` | `tests/ledger.rs::a_speeding_clip_declares_the_scaled_length_and_the_total_follows_it` |
-| 静音判定逐床做而非对整条混音(夹一条静音插片会整体绕过响度门) | `tests/audio_mix.rs::the_silence_decision_is_over_the_whole_mix_and_not_over_each_bed` |
-| ASS 文档不声明画布 `PlayResX/Y`,libass 退回 384×288,字幕全部错位 | `tests/captions.rs::the_document_declares_the_canvas_as_its_play_resolution` |
-| `Motion::curves()` 与类型脱节 → 属性逃过校验且 issue 无字段名 | `crates/film-ir/tests/`,结构化而非硬编码清单 |
-
-其余本轮修,同样进行中:
+### 8.3 进行中
 
 | 缺陷 | 状态 |
 |---|---|
-| 区间渲染让门的时间码静默全错 | `GateOptions.frame_origin` |
-| 响度门指向不存在的 `--tolerance` | 改为指向真实机制 |
-| `Profile.target_lufs` 是死字段 | 响度门分成两个可区分的判定 |
-| 质量门阈值完全不可配置 | `film-gate/src/config.rs` 的 JSON 阈值文档 |
-| `stage` 缺 `run:render`,渲染失败与工具缺失无法分辨 | 渲染失败也要带 stage |
 | IR 无法指名 `order` / `opacity` / `blend` / 曝光 / 色温 / pivot | SPEC §4 的 jsonc 片段要变成真的 |
+| `Motion::curves()` 与类型脱节 → 属性逃过校验且 issue 无字段名 | 从生成的 schema 派生期望集,非手写清单 |
+| `film-lang gate` 收不到 `frame_origin`,`look draft` 用散文教 agent 手工加 | 补 `--frame-origin`,并改掉那段散文 |
+| BOM 开头的 IR 文件被 `project::load` 拒绝 | 启动每条命令的文件读不了,是更严重的一个 |
+| `Drawn::bbox` 与覆盖掩码不一致(bbox 说 16 像素,掩码写 12) | `geom` 归属待定,谁对谁错要证明 |
 
 ### 8.4 仍未修(必须带走)
 
@@ -304,7 +303,14 @@ preview.rs  预览四形态
 | 素材色彩属性不在 IR,`SourceColour::DEFAULT` 是猜测 | 等 `film-ir` 让出写权;`Plan::compile_with` 已预留接口,落地是改一个调用点 |
 | `numeric::atempo_stages` 在 `speed <= 0` 不终止 | E029 已要求 `speed_curve` 每键 > 0,validate 后不可达;但它现在是 `film-exec` 的公开 API |
 | libass 无视字幕主色的 alpha 字节(`#FFFFFF00` == `#FFFFFFFF`) | libass 行为,绕它就得让字幕对自己的样式撒谎;已报告,见 ADR 0005 |
-| `film-exec/src/geom.rs` 等处仍引用已删除的 `film-render` 模块 | 随删除批次清理 |
+| `look draft` 标 `"gateable": false` 但无人强制 | `gate` 是独立调用,两者之间无状态传递;做跨调用状态是更大的设计问题,不在本轮 |
+
+### 8.5 SPEC 自身的一条已作废条目
+
+原表列了「`stage` 缺 `plan:`」。**该条不再成立**:CLI 重接时独立的 `plan` 与
+`render` 命令已被删除,`run --plan-only` 取代了前者。没有 `plan` 命令,就没有
+需要标记的 `plan:` 阶段。`run:check` / `run:render` / `run:gate` 三个阶段构成
+当前的完整词汇表,记录在 `crates/film-cli/src/out.rs` 的 `stage()` 上。
 
 ---
 

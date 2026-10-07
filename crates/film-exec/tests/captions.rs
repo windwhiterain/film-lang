@@ -577,6 +577,51 @@ fn a_cue_reaches_the_plan_from_a_caption_track_and_from_nowhere_else() {
 }
 
 #[test]
+fn the_document_declares_the_canvas_as_its_play_resolution() {
+    // Ported from the filtergraph renderer's `writes_a_well_formed_ass`.
+    //
+    // The style table and the `Dialogue` lines are pinned by the tests above,
+    // which parse them back out of the document — so `[V4+ Styles]` and `[Events]`
+    // are covered by consequence. `PlayResX` / `PlayResY` were not: they are a
+    // header line, so nothing else in this file reads them.
+    //
+    // They are load-bearing. libass scales the whole document to `PlayRes`, so a
+    // document that omits it is laid out against libass's own 384x288 default:
+    // every caption is the wrong size, and every margin and alignment is a
+    // fraction of the wrong canvas. The document still parses, still names a
+    // style per cue, and still renders — just not where the film asked.
+    let ass = doc(vec![cue(0, 48, "x", Some(narration_style()))]);
+
+    for section in ["[Script Info]", "[V4+ Styles]", "[Events]"] {
+        assert!(ass.contains(section), "the document has {section}:\n{ass}");
+    }
+    assert!(
+        ass.contains("PlayResX: 1920") && ass.contains("PlayResY: 1080"),
+        "the canvas is the play resolution, and it is the canvas the caller named:\n{ass}"
+    );
+
+    // The resolution follows the canvas rather than a constant, because a
+    // quarter-size preview is the same document at a different size.
+    let quarter = film_exec::captions::document(
+        &[Captions {
+            track_id: "S1".into(),
+            cues: vec![cue(0, 48, "x", None)],
+        }],
+        fps24(),
+        480,
+        270,
+    );
+    assert!(
+        quarter.contains("PlayResX: 480") && quarter.contains("PlayResY: 270"),
+        "a 480x270 render declares 480x270:\n{quarter}"
+    );
+    assert!(
+        !quarter.contains("PlayResX: 1920"),
+        "and does not carry the full-size one over: {quarter}"
+    );
+}
+
+#[test]
 fn a_blank_caption_is_dropped_rather_than_written_as_an_empty_line() {
     // An empty `Dialogue` still occupies time in libass and still reserves a
     // line of vertical space, so it is not a no-op.

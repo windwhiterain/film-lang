@@ -326,6 +326,52 @@ fn the_write_boundary_lands_on_the_range_it_was_told_to_use() {
 }
 
 #[test]
+fn the_write_boundary_conforms_the_delivery_to_4_2_0() {
+    // Ported from the filtergraph renderer's
+    // `the_delivered_streams_are_conformed_to_4_2_0_and_48k`.
+    //
+    // The compositor holds 4:4:4 and hands the encoder `-pix_fmt yuv444p16le`,
+    // which is SPEC C15: chroma subsampling never enters the compositor. The
+    // reduction therefore has to happen here, at the write boundary, and nothing
+    // downstream of it will do it for us.
+    //
+    // The flag above (`flags=area`, asserted by
+    // `the_encode_arguments_carry_the_bitexact_flags`) says *how* to average; it
+    // does not say the result is 4:2:0. Dropping `format=yuv420p` leaves the
+    // encoder to pick, it picks 4:4:4 because that is what it was handed, and the
+    // delivered file is twice the chroma resolution of every platform that will
+    // play it — silently, with the test suite still green.
+    let spec = EncodeSpec::new(320, 240, fps("24"));
+    let filter = output_filter(&spec);
+    assert!(
+        filter.contains("format=yuv420p"),
+        "the delivery is conformed to 4:2:0 here and nowhere else: {filter}"
+    );
+    // Named, not defaulted to `auto`: the same rule the matrix and the range obey.
+    assert!(!filter.contains("auto"), "{filter}");
+
+    // The reduction has to be the *last* thing in the chain, after the matrix and
+    // the range, or the encoder re-negotiates the format it was just handed.
+    let at = filter.rfind("format=yuv420p").expect("the format is named");
+    let matrix = filter
+        .rfind("in_color_matrix=")
+        .expect("the matrix is named");
+    let range = filter.rfind("range=").expect("the range is named");
+    assert!(
+        matrix < at && range < at,
+        "colour first, subsample last: {filter}"
+    );
+
+    // And the delivered arguments agree: full chroma in, 4:2:0 out. The `-vf` is
+    // what the delivery actually runs, so it has to be the filter above.
+    let joined = encode_args(Path::new("out.mkv"), &spec).join(" ");
+    assert!(
+        joined.contains(&format!("-vf {}", filter)),
+        "the conforming filter is the one the delivery runs: {joined}"
+    );
+}
+
+#[test]
 fn a_scale_is_a_rational_so_a_view_size_is_the_same_on_every_machine() {
     assert_eq!(
         Scale::new(1, 4).expect("legal").size((1920, 1080)),

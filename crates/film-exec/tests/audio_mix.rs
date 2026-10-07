@@ -263,6 +263,97 @@ fn a_silent_bed_on_its_own_is_still_a_stream_of_zeros() {
 // -------------------------------------------------------------- refusals
 
 #[test]
+fn the_silence_decision_is_over_the_whole_mix_and_not_over_each_bed() {
+    // Ported from the filtergraph renderer's
+    // `one_silent_clip_among_loud_ones_still_gets_normalised` and
+    // `a_bed_alone_is_enough_to_make_the_film_not_silent`, which are the two
+    // directions of one decision: *is this film silent?*
+    //
+    // The old renderer made that decision per picture segment, so a film carrying
+    // one silent insert was judged silent and skipped `loudnorm` entirely — while
+    // the report still claimed the target. And the converse: a silent slideshow
+    // with a narration over it is silent and loud at the same time, and asking
+    // only about the picture segments leaves a narrated film unnormalised.
+    //
+    // `a_silent_bed_on_its_own_is_still_a_stream_of_zeros` above pins the all-
+    // silent direction. This pins the two mixed ones, which are the ones a
+    // per-bed decision gets wrong.
+    //
+    // `loudnorm` on digital silence divides by a zero measurement, emits NaN, and
+    // the encoder then aborts with a message naming the encoder rather than the
+    // filter — so "is it silent" is a decision with teeth on both sides.
+    use film_exec::audio::normalise;
+
+    // A silent stretch in the middle of a film that is otherwise audible.
+    //
+    // The silent bed is placed where *nothing else* sounds, which is the whole
+    // point: `mix` sums, so a silent bed on top of a loud one leaves no silence
+    // in the output and would prove nothing. Here frames 12..24 are genuinely
+    // zero and frames 0..12 and 24..36 are not.
+    let beds = vec![
+        bed_of_frames("head", 0, 12, 0.5),
+        Bed::silent("silent-insert", Frame(12), at(12), format_of(1)),
+        bed_of_frames("tail", 24, 12, 0.5),
+    ];
+    let (mut mixed, report) = mix(&beds, Frame(36), FPS, format_of(1)).expect("a mix");
+    assert_eq!(report.beds, 3, "every bed is in the mix");
+    assert!(
+        !mixed.is_digital_silence(),
+        "one silent insert does not make the film silent"
+    );
+    // The fixture has to be the shape it claims to be, or the assertion below is
+    // passing for the wrong reason: there really is a silent stretch, and it is
+    // bounded by sound on both sides.
+    let silent_run = (0..mixed.frames())
+        .filter(|n| mixed.sample(*n, 0) == 0.0)
+        .count();
+    assert_eq!(
+        silent_run,
+        at(12),
+        "12 frames of real silence between two audible stretches"
+    );
+    assert!(mixed.sample(0, 0) > 0.0, "before the insert there is sound");
+    assert!(
+        mixed.sample(mixed.frames() - 1, 0) > 0.0,
+        "and after it too"
+    );
+    let normalisation = normalise(&mut mixed, -14.0).expect("a legal target");
+    assert!(
+        normalisation.applied,
+        "a film with a silent stretch in it still needs its loudness target"
+    );
+
+    // And the converse: a bed on its own is enough to make the film not silent,
+    // even though the picture behind it carries nothing.
+    let lone = vec![bed_of_frames("narration", 0, 24, 0.5)];
+    let (mut narration, _) = mix(&lone, Frame(24), FPS, format_of(1)).expect("a mix");
+    assert!(!narration.is_digital_silence());
+    assert!(
+        normalise(&mut narration, -14.0)
+            .expect("a legal target")
+            .applied,
+        "a narrated slideshow is not a silent film"
+    );
+
+    // The boundary the decision actually turns on, so the two halves above are
+    // not both passing for the same reason: silence throughout is silence, and
+    // one non-zero sample anywhere is not.
+    let all_silent = vec![
+        Bed::silent("a", Frame(0), at(12), format_of(1)),
+        Bed::silent("b", Frame(12), at(12), format_of(1)),
+    ];
+    let (mut silent, _) = mix(&all_silent, Frame(24), FPS, format_of(1)).expect("a mix");
+    assert!(silent.is_digital_silence());
+    let bypassed = normalise(&mut silent, -14.0).expect("a legal target");
+    assert!(!bypassed.applied, "silence must bypass normalisation");
+    assert_eq!(bypassed.measured_lufs, None, "and report no measurement");
+    assert!(
+        silent.data().iter().all(|v| v.is_finite()),
+        "no NaN anywhere: normalising silence is the defect"
+    );
+}
+
+#[test]
 fn a_bed_that_overruns_the_timeline_is_refused() {
     // The ledger decides every clip's length, so this cannot happen for a plan
     // from `Plan::compile`. It is still refused rather than truncated: a silent

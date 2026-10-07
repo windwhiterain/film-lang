@@ -392,6 +392,69 @@ fn the_window_carries_its_own_origin() {
 }
 
 #[test]
+fn a_speeding_clip_declares_the_scaled_length_and_the_total_follows_it() {
+    // Ported from the filtergraph renderer's `speed_scales_the_declared_timeline_length`,
+    // which existed because "if this drifts, every downstream xfade offset is
+    // computed from a wrong position".
+    //
+    // Asserted through `Plan::compile` rather than on `LayerTiming` alone, because
+    // `constant_speed_matches_the_old_path_wherever_the_old_path_was_exact` above
+    // already pins the timing *function*. What it cannot see is whether the plan
+    // *uses* that length — and a plan that scaled the decoder's timestamps but
+    // declared `src_out - src_in` would keep every one of those tests green while
+    // doubling the film.
+    let scaled = |speed: f64| {
+        let mut c = clip("c1", "a", 0, 240, 0);
+        c.speed = speed;
+        film_one_asset(
+            "scaled",
+            rate("24"),
+            64,
+            64,
+            "src.mkv",
+            rate("24"),
+            vec![track("V1", film_ir::TrackKind::Video, vec![c])],
+        )
+    };
+
+    for (speed, want) in [(1.0, 240i64), (2.0, 120), (0.5, 480)] {
+        let plan = Plan::compile(&scaled(speed)).expect("a valid film");
+        assert_eq!(
+            plan.layers[0].timing(rate("24")).expect("timing").len(),
+            Frame(want),
+            "{speed}x on 240 source frames occupies {want} timeline frames"
+        );
+        assert_eq!(plan.total_frames(), Frame(want), "speed {speed}");
+    }
+
+    // And the total follows the *scaled* end, not the unscaled one: a 24-frame
+    // clip placed where the sped-up clip actually ends lands at 144. A plan that
+    // read the unscaled end would place it at 264 and report 288 frames.
+    let mut first = clip("c1", "a", 0, 240, 0);
+    first.speed = 2.0;
+    let film = film_one_asset(
+        "scaled-pair",
+        rate("24"),
+        64,
+        64,
+        "src.mkv",
+        rate("24"),
+        vec![track(
+            "V1",
+            film_ir::TrackKind::Video,
+            vec![first, clip("c2", "a", 0, 24, 120)],
+        )],
+    );
+    let plan = Plan::compile(&film).expect("a valid film");
+    assert_eq!(
+        plan.layers[1].at,
+        Frame(120),
+        "the second clip starts at 120"
+    );
+    assert_eq!(plan.total_frames(), Frame(144), "120 + 24");
+}
+
+#[test]
 fn the_ledger_ceiling_is_documented_and_reachable() {
     assert_eq!(MAX_CLIP_FRAMES, 1 << 26, "31 days at 24fps");
     let t = timing(0, MAX_CLIP_FRAMES, "24", "24", 1.0);

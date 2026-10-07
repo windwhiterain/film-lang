@@ -53,6 +53,7 @@ use film_ir::Frame;
 
 use crate::colour::{Rgb, Yuv};
 use crate::plan::{Layer, SourceColour};
+use crate::sequence::SequenceInput;
 use crate::{Canvas, ExecError, Working, tool_path};
 
 /// The pixel format every decoder produces. Full chroma, 16-bit, planar.
@@ -216,12 +217,18 @@ impl Decoder {
         height: u32,
         config: &DecodeConfig,
         clip: &str,
+        sequence: Option<&SequenceInput>,
     ) -> Result<Decoder, ExecError> {
         let path = root.join(&layer.asset_path);
-        if !path.is_file() {
+        // A frame sequence's path is a *pattern* and never exists as a file, so
+        // the `is_file` check that catches a typo for every other asset is not a
+        // valid question here. Its own check is the one in `crate::sequence`:
+        // the pattern was resolved from the files, which is a stronger statement
+        // than "a file with this name exists".
+        if sequence.is_none() && !path.is_file() {
             return Err(ExecError::ToolMissing(layer.asset_path.clone()));
         }
-        let args = decode_args(layer, from, width, height, config);
+        let args = decode_args(layer, from, width, height, config, sequence);
         let exe = tool_path("ffmpeg")?;
         let mut child = Command::new(&exe)
             .args(&args)
@@ -399,6 +406,7 @@ pub fn decode_args(
     width: u32,
     height: u32,
     config: &DecodeConfig,
+    sequence: Option<&SequenceInput>,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
@@ -413,8 +421,22 @@ pub fn decode_args(
         args.push("-ss".into());
         args.push(seek_seconds(from, layer.asset_fps));
     }
+    // **Before** the `-i`, because they are options of that input. Placed after
+    // it they are read as output options, the image2 demuxer falls back to 25
+    // fps, and a declared 24 fps sequence renders at the wrong length with exit
+    // code 0. This ordering is the second measured trap in `crate::sequence`,
+    // and the first (a hole in the numbering) is refused before we get here.
+    if let Some(input) = sequence {
+        args.extend(input.input_args());
+    }
     args.push("-i".into());
-    args.push(layer.asset_path.clone());
+    // The corrected pattern, so a width the files actually have is the width the
+    // demuxer is asked for. `%05d` against files named `frame_1` matches nothing
+    // and renders empty, which is the third measured trap.
+    args.push(match sequence {
+        Some(input) => input.pattern.display().to_string(),
+        None => layer.asset_path.clone(),
+    });
     args.push("-an".into());
     args.push("-sn".into());
     args.push("-vf".into());

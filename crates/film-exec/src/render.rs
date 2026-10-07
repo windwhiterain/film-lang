@@ -105,6 +105,15 @@ impl Renderer {
     /// the layers alive in the window, so dropping it mid-range kills the
     /// subprocesses rather than leaving them decoding a film nobody is watching.
     pub fn frames(&mut self, range: Range<Frame>) -> Result<Frames<'_>, ExecError> {
+        // Sequence verification happens here, once per window, **before** the
+        // first frame. It is the only place it can be cheap: a decoder is opened
+        // lazily, so a hole in a sequence that the window never reaches would
+        // otherwise never be looked for, and a window that does reach it would
+        // discover it half way through a render and leave a partial file behind.
+        // The check is deliberately at window level rather than per layer for
+        // the same reason the range is a window at all: one preflight, then a
+        // pull loop with no I/O decisions left in it.
+        let sequences = crate::sequence::resolve(&self.plan, &self.root)?;
         let ledger = FrameLedger::new(&self.plan, range)?;
         let placed = Placed::new((self.view.width, self.view.height));
         Ok(Frames {
@@ -117,6 +126,7 @@ impl Renderer {
             placed,
             geometry: HashMap::new(),
             grades: HashMap::new(),
+            sequences,
             index: 0,
             done: false,
         })
@@ -153,6 +163,10 @@ pub struct Frames<'a> {
     geometry: HashMap<usize, TransformTrack>,
     /// Per live layer, the same for its grade.
     grades: HashMap<usize, Grade>,
+    /// Frame-sequence assets resolved from the files, one per distinct sequence
+    /// asset. Empty for a film with no sequences, which is the common case and
+    /// costs one allocation at window level.
+    sequences: HashMap<String, crate::sequence::SequenceInput>,
     index: u64,
     done: bool,
 }
@@ -240,6 +254,7 @@ impl Frames<'_> {
                         height,
                         &self.renderer.decode,
                         &layer.clip_id,
+                        self.sequences.get(&layer.asset_id),
                     )?;
                     self.renderer.decoders_opened += 1;
                     e.insert(decoder)

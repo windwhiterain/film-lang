@@ -510,16 +510,18 @@ impl Plan {
                             asset: clip.asset.clone(),
                         })?;
                 if asset.media.kind == MediaKind::FrameSequence {
-                    return Err(ExecError::Unimplemented {
-                        what: "a frame-sequence asset",
-                        phase: "sequences are not wired in this phase",
-                        detail: format!(
-                            "asset `{}`: the image2 demuxer stops at the first missing index and \
-                             exits 0, so a sequence needs the completeness check before it can \
-                             be decoded here",
-                            asset.id
-                        ),
-                    });
+                    // A sequence is a layer like any other. What made this a
+                    // refusal was not that a sequence is hard to composite — it
+                    // is not — but that the image2 demuxer truncates at the first
+                    // hole and exits 0. That is now checked before the first
+                    // subprocess opens, in `crate::sequence::resolve`, and it
+                    // names the frame. The plan itself stays pure: it does no
+                    // I/O and does not need to know whether the files are there.
+                    notes.push(format!(
+                        "asset `{}` is a frame sequence; its numbering is verified \
+                         against the files on disk before any frame is decoded",
+                        asset.id
+                    ));
                 }
 
                 let speed = SpeedSpec::from_clip(clip)?;

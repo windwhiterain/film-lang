@@ -18,6 +18,17 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+# `film-media` for the frame-sequence rule only: which pattern reads a
+# directory, and which widths that directory actually has. That rule already
+# lives there and already has a comment saying two copies of it drifted apart
+# during development and truncated a sequence between them, so duplicating it
+# here to preserve a sibling edge would reintroduce the measured defect.
+#
+# The dependency direction is still one-way and still acyclic: media -> ir and
+# exec -> media -> ir, both below cli. SPEC §5.1 forbids an edge pointing *up*,
+# not two crates at the same level having one between them.
+film-media = { workspace = true }
+
 # Dev only, and the reason is the test rather than the code. The loudness
 # agreement test has to compare against the measurement the `loudness` gate
 # actually makes, which is `film_media::detect::measure_loudness` and its

@@ -132,6 +132,7 @@ pub mod plan;
 pub mod property;
 pub mod render;
 pub mod schedule;
+pub mod sequence;
 
 pub use audio::{AudioFormat, Bed, GainCurve, Samples};
 pub use blend::{BlendMode, Join, JoinKind, Paint};
@@ -328,6 +329,21 @@ pub enum ExecError {
     BadAudioRange {
         from_secs: f64,
         to_secs: Option<f64>,
+    },
+
+    // ------------------------------------------------- frame sequences (C11)
+    /// A frame sequence the files on disk do not support.
+    ///
+    /// Its own variant because every one of these is a case where ffmpeg exits 0
+    /// and writes a valid, wrong file: a pattern matching nothing renders empty,
+    /// and a hole in the numbering renders short. C11 makes frame-sequence
+    /// completeness film-lang's job, and this is that job refusing rather than
+    /// reporting — see [`crate::sequence`].
+    #[error("frame sequence `{asset}` (`{pattern}`): {problem}")]
+    SequenceProblem {
+        asset: String,
+        pattern: String,
+        problem: String,
     },
 }
 

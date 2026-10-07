@@ -485,7 +485,7 @@ impl Frames<'_> {
             // takes the rows it was given rather than being handed a slice of
             // them: the read side has nothing that needs to be exclusive.
             let first = rows.start as usize * width as usize;
-            let pixels = rows.len() as usize * width as usize;
+            let pixels = rows.len() * width as usize;
             crate::decode::to_working_planes(
                 &frame.y[first..first + pixels],
                 &frame.u[first..first + pixels],

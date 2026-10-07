@@ -241,6 +241,13 @@ impl Decoder {
     /// asset. So a range render opens a decoder at the frame it needs and never
     /// decodes the frames before it — which is what makes a preview of `[a, b)`
     /// cost `b - a` frames instead of `b`.
+    ///
+    /// Eight parameters is a lot, and every one of them is a different thing the
+    /// caller has to know anyway: which layer, which asset on disk, which frame,
+    /// at what size, in which working space, with which tool, and which clip to
+    /// name in a failure. A context struct would be one more thing to construct
+    /// and would hide exactly the arguments a reader needs to see side by side.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         layer: &Layer,
         root: &Path,

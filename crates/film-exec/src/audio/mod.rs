@@ -183,11 +183,10 @@ impl Samples {
 
     /// Sample positions, one per channel.
     pub fn frames(&self) -> usize {
-        if self.channels == 0 {
-            0
-        } else {
-            self.data.len() / self.channels
-        }
+        // A zero-channel buffer has no positions rather than an infinite number of
+        // them, and `checked_div` says which it is without a branch the optimiser
+        // has to reason about.
+        self.data.len().checked_div(self.channels).unwrap_or(0)
     }
 
     pub fn channels(&self) -> usize {

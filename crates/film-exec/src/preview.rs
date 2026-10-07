@@ -138,10 +138,10 @@ pub fn sample(range: &std::ops::Range<Frame>, cells: usize) -> Vec<Frame> {
     if span <= 0 {
         return Vec::new();
     }
-    let n = cells
-        .max(1)
-        .min(film_media::contact::MAX_CELLS)
-        .min(span as usize);
+    // `span > 0` above, so both bounds are at least one and this is a clamp
+    // rather than three separate steps: the maximum is the small value and the
+    // minimum is the smaller of the two limits.
+    let n = cells.clamp(1, film_media::contact::MAX_CELLS.min(span as usize));
     (0..n)
         .map(|i| Frame(range.start.0 + ((i as f64) * (span as f64 / n as f64)).round() as i64))
         .collect()
@@ -241,6 +241,12 @@ pub fn sheet(
 /// decoders, its own cursor, the same [`Renderer::frames`] call a delivery
 /// makes. There is no window that takes a different path because it is a
 /// preview (SPEC C13); the concurrency is above that call and nowhere inside it.
+/// One mutex per window, each holding that window's finished cells, and the
+/// hash of every pixel drawn.
+///
+/// Spelled out rather than aliased: the return type says what it is twice over,
+/// and an alias would only move the name somewhere else.
+#[allow(clippy::type_complexity)]
 fn pull(
     renderer: &Renderer,
     windows: &[std::ops::Range<Frame>],

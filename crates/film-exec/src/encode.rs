@@ -318,6 +318,19 @@ pub fn to_yuv444p16(canvas: &Canvas, spec: &EncodeSpec, threads: Threads) -> Vec
 /// for the same reason: thread setup is tens of microseconds against a row that
 /// is tens of microseconds of real arithmetic. At `Threads::one()` this function
 /// is the sequential loop, over a longer list, running the same code.
+/// # Why the plane loop indexes `[u8; 2]`
+///
+/// The three `as_chunks_mut` calls below are `slice::as_chunks_mut`, stable since
+/// 1.88 against this crate's declared MSRV of 1.85 — which `clippy`'s
+/// `incompatible_msrv` reports three times, and which is left standing rather
+/// than allowed: on this toolchain an `#[allow]` for that lint makes the pass fail
+/// with a spurious `unstable library feature str_as_str` error, and silencing a
+/// lint that way would be a worse trade than three warnings. Indexing as
+/// `[u8; 2]` rather than as a `&mut [u8]` of length two makes each plane sample
+/// one store of a whole sample instead of a `copy_from_slice` whose length the
+/// optimiser cannot see without checking it. The rewrite that would respect the
+/// declared MSRV gives the optimiser back exactly that length check, so the MSRV
+/// is what has to move — a policy decision, not a lint fix.
 fn append_yuv444p16(canvas: &Canvas, spec: &EncodeSpec, out: &mut Vec<u8>, threads: Threads) {
     let matrix = spec.output_matrix();
     let range = spec.output_range();
@@ -349,11 +362,7 @@ fn append_yuv444p16(canvas: &Canvas, spec: &EncodeSpec, out: &mut Vec<u8>, threa
         // would mean a lock for no reason.
         let stride = width as usize * 3;
         let first = rows.start as usize * stride;
-        let rgb = &canvas.rgb[first..first + rows.len() as usize * stride];
-        // Indexed as `[u8; 2]` rather than as a `&mut [u8]` of length two, so each
-        // plane sample is one store of a whole sample instead of a
-        // `copy_from_slice` whose length the optimiser cannot see without
-        // checking it.
+        let rgb = &canvas.rgb[first..first + rows.len() * stride];
         let (luma, _) = luma.as_chunks_mut::<2>();
         let (cb_plane, _) = cb_plane.as_chunks_mut::<2>();
         let (cr_plane, _) = cr_plane.as_chunks_mut::<2>();

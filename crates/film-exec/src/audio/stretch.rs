@@ -248,9 +248,8 @@ impl Stretch {
             analysis += analysis_hop;
         }
 
-        for o in 0..out_len {
-            let w = weight[o];
-            if w > 0.0 {
+        for (o, w) in weight.iter().take(out_len).enumerate() {
+            if *w > 0.0 {
                 let base = o * channels;
                 for c in 0..channels {
                     out[base + c] /= w;

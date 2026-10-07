@@ -31,6 +31,8 @@ use std::path::{Path, PathBuf};
 use film_ir::Frame;
 
 use crate::blend;
+use crate::captions::rasteriser::{Rasteriser, Window as CaptionWindow};
+use crate::captions;
 use crate::decode::{DecodeConfig, Decoder};
 use crate::encode::{EncodeSpec, Encoder};
 use crate::geom::{Placed, TransformTrack};
@@ -116,6 +118,10 @@ impl Renderer {
         let sequences = crate::sequence::resolve(&self.plan, &self.root)?;
         let ledger = FrameLedger::new(&self.plan, range)?;
         let placed = Placed::new((self.view.width, self.view.height));
+        // Opened here, before the first frame, for the same reason the sequence
+        // check is: a window whose captions cannot be drawn must be refused while
+        // there is still nothing on disk to leave behind, not half way through.
+        let captions = self.open_captions(&ledger)?;
         Ok(Frames {
             renderer: self,
             ledger,
@@ -127,9 +133,41 @@ impl Renderer {
             geometry: HashMap::new(),
             grades: HashMap::new(),
             sequences,
+            captions,
             index: 0,
             done: false,
         })
+    }
+
+    /// The caption rasteriser this window needs, or `None`.
+    ///
+    /// **A question about the window, not about the film.** A film with captions
+    /// but a window that lands before the first cue gets no subprocess at all,
+    /// which is what keeps the cost proportional to the captions actually on
+    /// screen rather than to the film's cue list. A film with no captions gets
+    /// none either, and that is the whole of what "captions are optional" means
+    /// here.
+    ///
+    /// The cues are rebased onto the window before the rasteriser sees them, so
+    /// the rasteriser is never told where the window started — see
+    /// [`captions::window_cues`].
+    fn open_captions(&self, ledger: &FrameLedger) -> Result<Option<Rasteriser>, ExecError> {
+        let window = ledger.range();
+        let cues = captions::window_cues(&self.plan.captions, window.clone());
+        if cues.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Rasteriser::open(
+            CaptionWindow {
+                fps: self.plan.film_fps,
+                width: self.view.width,
+                height: self.view.height,
+                origin: window.start,
+                count: Frame(window.end.0.saturating_sub(window.start.0)),
+            },
+            &cues,
+            &self.root,
+        )?))
     }
 
     /// The window a call to [`Renderer::frames`] would produce, without producing
@@ -167,6 +205,11 @@ pub struct Frames<'a> {
     /// asset. Empty for a film with no sequences, which is the common case and
     /// costs one allocation at window level.
     sequences: HashMap<String, crate::sequence::SequenceInput>,
+    /// One caption rasteriser for the whole window, or `None` when no cue lands
+    /// on it. Pulled one overlay per frame, in the same lockstep as the decoders
+    /// and for the same reason: the whole overlay stream is never in memory at
+    /// once.
+    captions: Option<Rasteriser>,
     index: u64,
     done: bool,
 }
@@ -311,6 +354,14 @@ impl Frames<'_> {
                 }
             }
         }
+        // Captions last, and always: a caption is over the picture under every
+        // z, so compositing one before a layer would let that layer paint over
+        // the text it was written on top of. The overlay arrives by timeline
+        // frame, not by position in a stream, so this is the frame loop's clock
+        // and not a second schedule.
+        if let Some(raster) = self.captions.as_mut() {
+            raster.overlay_at(timeline)?.composite_onto(&mut canvas, working)?;
+        }
         Ok(canvas)
     }
 
@@ -336,6 +387,23 @@ impl Frames<'_> {
             self.trackers.remove(&layer);
             self.geometry.remove(&layer);
             self.grades.remove(&layer);
+        }
+    }
+}
+
+impl Drop for Frames<'_> {
+    /// A window that ran to its end closes its rasteriser; a window the caller
+    /// abandoned does not, and killing it is the right answer rather than reading
+    /// overlays for frames nobody asked for.
+    fn drop(&mut self) {
+        if let Some(raster) = self.captions.take() {
+            if self.done {
+                // Best effort, for the reason `retire` gives: the frames this
+                // rasteriser contributed were already composited, and a non-zero
+                // exit after the last overlay is not a render failure. A real
+                // failure has already surfaced through `next`.
+                let _ = raster.finish();
+            }
         }
     }
 }

@@ -53,9 +53,12 @@
 //! [`rasteriser`]. What this module owns is everything above that line: which
 //! cues exist, which frames each one covers, which style each one wears, and the
 //! document those become. That is a complete, testable, auditable statement, and
-//! it is the statement `--plan-only` publishes.
+//! it is the statement `--plan-only` publishes. It is also the statement the
+//! rasteriser is handed, so what an agent audited and what libass draws cannot
+//! drift apart.
 
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use film_ir::{CaptionBody, CaptionPosition, CaptionStyle, Fps, Frame};
 use serde::{Deserialize, Serialize};
@@ -143,6 +146,62 @@ pub fn cues(track: &film_ir::Track, _fps: Fps) -> Result<Vec<CaptionCue>, ExecEr
 
 fn caption_body(clip: &film_ir::Clip) -> Option<&CaptionBody> {
     clip.caption.as_ref()
+}
+
+/// Every cue that lands on `window`, **rebased onto it**.
+///
+/// A window does not start at timeline frame zero (SPEC `frame_origin`), so the
+/// cues a rasteriser is handed have to be measured from the window's own first
+/// frame. Otherwise a preview of `[60, 84)` would be handed a caption whose
+/// `Dialogue` starts at `0:00:02.50` and the caption would appear on the window's
+/// *last* frame instead of its first — a file of the right length, with the
+/// captions in the wrong place, which is the failure this project lists among
+/// the old renderer's defects.
+///
+/// Two operations, in this order, and the order is the point:
+///
+/// 1. **The offset is applied in frames.** A cue at timeline 60 in a window
+///    opening at 60 becomes frame 0 — an exact integer, not a rounded one.
+/// 2. **The centisecond conversion happens afterwards**, inside [`document`], and
+///    exactly once.
+///
+/// Converting first and subtracting after would round twice: `round(a) - round(b)`
+/// is not `round(a - b)`, and the error is up to half a centisecond — 2.1 frames
+/// at 24 fps, and at the handover between two captions a visible one-frame
+/// flash. See the module docs on rounding once.
+///
+/// A cue clipped by the window is cut to the window, not dropped and not allowed
+/// to overrun: overlay frame `n` is timeline frame `window.start + n`, so a cue
+/// that ran past the end of the window would draw overlays for frames nobody is
+/// compositing.
+///
+/// Empty for a window no cue lands on, and **that empty answer is the reason a
+/// film with captions costs nothing to preview** before its first caption.
+pub fn window_cues(tracks: &[Captions], window: Range<Frame>) -> Vec<Captions> {
+    let (origin, end) = (window.start, window.end);
+    tracks
+        .iter()
+        .map(|track| Captions {
+            track_id: track.track_id.clone(),
+            cues: track
+                .cues
+                .iter()
+                .filter_map(|cue| {
+                    let first = cue.at.0.max(origin.0);
+                    let last = cue.end().0.min(end.0);
+                    if last <= first {
+                        return None;
+                    }
+                    Some(CaptionCue {
+                        at: Frame(first - origin.0),
+                        len: Frame(last - first),
+                        ..cue.clone()
+                    })
+                })
+                .collect(),
+        })
+        .filter(|track| !track.cues.is_empty())
+        .collect()
 }
 
 /// Every distinct style referenced, paired with the name it is filed under,
@@ -352,69 +411,11 @@ pub fn style_line(name: &str, style: &CaptionStyle, height: u32) -> String {
 
 // ------------------------------------------------------------- the pixels
 
-/// Draw one frame's captions, if libass is available.
+/// Turning the document into pixels.
 ///
-/// **The rasteriser, and why it is not here.** SPEC §1 is one `render()` for
-/// every output, so a caption has to be composited into the same `Canvas` the
-/// clips are painted into, in the working space, on the frame loop's clock.
-/// libass is the rasteriser that already knows how to lay out, wrap, shape and
-/// blend CJK text, and its per-frame API (`ass_render_frame`) exists for exactly
-/// a frame-stepped compositor — the old path shelled out to the ffmpeg
-/// `subtitles` filter instead, which hands a whole timeline to a separate
-/// process and is the execution model this rewrite exists to replace.
-///
-/// Reaching libass needs a **shared** `libass`, loaded at run time. This crate
-/// has no binding for one and adding a crate is a dependency decision that is
-/// not this module's to make, so the call is declared here and the loader
-/// lives in [`rasteriser`]. If libass cannot be found, that is an **error** and
-/// not a skip: a film with captions that renders a file with no captions in it
-/// is the silent degradation this project has already paid for once, and the
-/// project's rule is that unimplemented means error.
-pub mod rasteriser {
-    use super::CaptionCue;
-    use crate::ExecError;
-
-    /// What a rasteriser hands back for one frame: an RGBA overlay, premultiplied.
-    #[derive(Debug, Clone, PartialEq)]
-    pub struct Overlay {
-        pub width: u32,
-        pub height: u32,
-        /// `width * height * 4` bytes, R, G, B, A.
-        pub rgba: Vec<u8>,
-    }
-
-    /// Rasterise the cues alive on `frame` into an overlay for the working space.
-    ///
-    /// Split out as a trait so the *placement* questions — which frames a cue
-    /// covers, what happens at a window boundary, what a per-caption style
-    /// changes — are testable without a text shaper, and so a libass binding can
-    /// be added later without moving a line of this crate's logic.
-    pub trait Raster {
-        fn raster(
-            &mut self,
-            cues: &[CaptionCue],
-            frame: film_ir::Frame,
-            fps: film_ir::Fps,
-            width: u32,
-            height: u32,
-        ) -> Result<Overlay, ExecError>;
-    }
-
-    /// libass is not reachable from here.
-    ///
-    /// Its own error rather than a skipped frame, for the reason the module docs
-    /// give: a caption that silently does not appear is indistinguishable from a
-    /// caption that was never in the cut, and the one thing worse than a missing
-    /// feature is a missing feature that reports success.
-    pub fn libass_unavailable(what: &str) -> ExecError {
-        ExecError::Unimplemented {
-            what: "rasterising captions to pixels",
-            phase: "needs a shared libass at run time",
-            detail: format!(
-                "{what}. film-exec drives libass per frame rather than shelling out to \
-                 ffmpeg's `subtitles` filter, so it needs a libass shared library it can \
-                 load; the caption document itself is complete and is what `document()` returns"
-            ),
-        }
-    }
-}
+/// A separate file because the seam is a real one: everything above it is pure,
+/// auditable arithmetic over frames, and everything in it is a subprocess. The
+/// contract the compositor depends on is small — one RGBA overlay per timeline
+/// frame, composite in the working space, or an error — and it is stated once,
+/// in [`rasteriser::Overlay::composite_onto`].
+pub mod rasteriser;

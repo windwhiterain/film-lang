@@ -472,9 +472,15 @@ impl Plan {
                 // round-trips through JSON, so a plan that could *hold* a wipe
                 // would be a second way in for the one thing SPEC C8's silent-
                 // failure class is about. `wipe` and `dip_to_color` stay refused.
-                let join_kind = match &clip.transition_in {
+                let join = match &clip.transition_in {
                     None => None,
-                    Some(t) => JoinKind::resolve(t)?,
+                    Some(t) => match (JoinKind::resolve(t)?, t.frames()) {
+                        // A zero-frame join is a cut, and E020 refuses one declared
+                        // as anything else; storing it would divide by
+                        // `frames - 1` for a frame that does not exist.
+                        (Some(kind), frames) if frames.0 > 0 => Some((kind, frames)),
+                        _ => None,
+                    },
                 };
                 // Filters are resolved into `geometry` and `grade` below, and only
                 // the ones this phase does not own are refused. The refusal names
@@ -569,14 +575,8 @@ impl Plan {
                     geometry,
                     grade,
                 });
-                if let Some(kind) = join_kind {
-                    // A zero-frame join is a cut, and E020 refuses one declared as
-                    // anything else; storing it as a join would divide by
-                    // `frames - 1` for a frame that does not exist.
-                    let frames = clip.transition_in.as_ref().map(|t| t.frames()).unwrap_or_default();
-                    if frames.0 > 0 {
-                        declared.push((layers.len() - 1, kind, frames));
-                    }
+                if let Some((kind, frames)) = join {
+                    declared.push((layers.len() - 1, kind, frames));
                 }
             }
         }
@@ -726,7 +726,7 @@ fn wire_join(
     frames: Frame,
 ) -> Result<(), ExecError> {
     let join = Join::new(kind, layers[incoming_index].at, frames);
-    let end = join.end().ok_or_else(|| ExecError::ArithmeticOverflow {
+    let end = join.end().ok_or(ExecError::ArithmeticOverflow {
         what: "join end",
         layer_local: join.at.0,
     })?;

@@ -286,7 +286,9 @@ pub fn composite(working: Working, under: Rgb, over: Rgb, paint: Paint) -> Rgb {
 /// mixing.
 pub fn mix(working: Working, under: f32, over: f32, paint: Paint) -> f32 {
     let space = working.as_colour();
-    let blended = paint.mode.separable(space.decode(under), space.decode(over));
+    let blended = paint
+        .mode
+        .separable(space.decode(under), space.decode(over));
     space.encode(space.blend(space.decode(under), blended, paint.alpha))
 }
 

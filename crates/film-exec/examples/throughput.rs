@@ -37,10 +37,10 @@ use film_exec::encode::{EncodeSpec, Encoder, to_yuv444p16};
 use film_exec::geom::{Placed, Transform};
 use film_exec::grade::Grade;
 use film_exec::plan::{Layer, Plan, SourceColour};
-use film_exec::{Canvas, Renderer, Scale, View, Working};
+use film_exec::{Canvas, Renderer, Scale, Threads, View, Working};
 use film_ir::{
-    Asset, Clip, Curve, Film, Filter, Fps, Frame, Interp, KeyValue, MediaInfo, MediaKind,
-    Motion, Timebase, Track, TrackKind, Transition,
+    Asset, Clip, Curve, Film, Filter, Fps, Frame, Interp, KeyValue, MediaInfo, MediaKind, Motion,
+    Timebase, Track, TrackKind, Transition,
 };
 
 const RATE: &str = "24";
@@ -65,6 +65,16 @@ fn main() {
         stage_table(&bench_dir(), trials);
         return;
     }
+    if args.first().map(String::as_str) == Some("threads") {
+        let trials: u64 = args.get(1).and_then(|t| t.parse().ok()).unwrap_or(5);
+        threads_sweep(&bench_dir(), trials);
+        return;
+    }
+    if args.first().map(String::as_str) == Some("threshold") {
+        let trials: u64 = args.get(1).and_then(|t| t.parse().ok()).unwrap_or(5);
+        threshold_sweep(&bench_dir(), trials);
+        return;
+    }
     match film_exec::tool_path("ffmpeg") {
         Ok(p) if p.is_file() => {}
         _ => {
@@ -74,7 +84,12 @@ fn main() {
     }
     let dir = bench_dir();
     println!("bench dir: {}", dir.display());
-    println!("{} threads, release profile", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0));
+    println!(
+        "{} threads, release profile",
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(0)
+    );
 
     stage_table(&dir, 3);
     transfer_function_cost(&dir);
@@ -90,9 +105,13 @@ fn main() {
 // The stage table
 // ===========================================================================
 
-fn stage_table(dir: &Path, trials: u64) {    let frames = 240u64;
+fn stage_table(dir: &Path, trials: u64) {
+    let frames = 240u64;
     let (w, h) = CANVAS;
-    println!("\n================ stages, {} frames at {w}x{h} ================", frames);
+    println!(
+        "\n================ stages, {} frames at {w}x{h} ================",
+        frames
+    );
     let root = dir.join("stages");
     let _ = std::fs::create_dir_all(&root);
     make_source(&root, &format!("src_{w}x{h}.mkv"), frames as u32, w, h);
@@ -102,11 +121,7 @@ fn stage_table(dir: &Path, trials: u64) {    let frames = 240u64;
     let pixels = (w as u64) * (h as u64);
 
     let trials = trials;
-    let decode = best_of(trials, || {
-        time(|| {
-            decode_once(&root, layer, frames, w, h)
-        })
-    });
+    let decode = best_of(trials, || time(|| decode_once(&root, layer, frames, w, h)));
 
     // One decoded frame, held. This is what the pull loop already keeps.
     let raw = decode_frame(&root, layer, w, h);
@@ -117,36 +132,63 @@ fn stage_table(dir: &Path, trials: u64) {    let frames = 240u64;
     let (convert, write) = encode_parts(&root, &film, frames, w, h);
 
     let render = best_of(trials, || {
-        time(|| {
-            render_once(&root, &film, frames, w, h)
-        })
+        time(|| render_once(&root, &film, frames, w, h, Threads::default()))
     });
 
     let delivery = best_of(trials, || {
         time(|| {
-            delivery_once(&root, &film, frames, w, h, "delivery.mp4")
+            delivery_once(
+                &root,
+                &film,
+                frames,
+                w,
+                h,
+                "delivery.mp4",
+                Threads::default(),
+            )
         })
     });
 
     let mpix = (pixels * frames) as f64 / 1.0e6;
-    println!("\n{:<44} {:>10} {:>10} {:>12}", "stage", "total ms", "ms/frame", "Mpix/s");
+    println!(
+        "\n{:<44} {:>10} {:>10} {:>12}",
+        "stage", "total ms", "ms/frame", "Mpix/s"
+    );
     println!("{}", "-".repeat(80));
-    row("decode only (subprocess + pipe + split)", decode, frames, pixels);
+    row(
+        "decode only (subprocess + pipe + split)",
+        decode,
+        frames,
+        pixels,
+    );
     println!();
     row("composite total (no subprocess)", composite, frames, pixels);
     println!("  --- composite broken down ---");
-    row("  to_working (yuv -> working RGB)", parts.to_working, frames, pixels);
+    row(
+        "  to_working (yuv -> working RGB)",
+        parts.to_working,
+        frames,
+        pixels,
+    );
     row("  geom::draw (resample)", parts.draw, frames, pixels);
     row("  grade::apply_covered", parts.grade, frames, pixels);
     row("  blend::paint_into", parts.blend, frames, pixels);
     println!();
-    row("encode convert only (RGB -> yuv444p16)", convert, frames, pixels);
+    row(
+        "encode convert only (RGB -> yuv444p16)",
+        convert,
+        frames,
+        pixels,
+    );
     row("encode write only (convert + pipe)", write, frames, pixels);
     println!();
     row("render loop (decode + composite)", render, frames, pixels);
     row("delivery (render + encode)", delivery, frames, pixels);
     println!("{}", "-".repeat(80));
-    println!("delivery moved {mpix:.1} Mpix in {:.2} s", delivery.as_secs_f64());
+    println!(
+        "delivery moved {mpix:.1} Mpix in {:.2} s",
+        delivery.as_secs_f64()
+    );
     println!(
         "sum of parts {:.0} ms vs delivery {:.0} ms (decode+composite+encode-write)",
         (decode + composite + write).as_secs_f64() * 1000.0,
@@ -229,12 +271,12 @@ fn transfer_function_cost(dir: &Path) {
     };
 
     let (read_linear, read_gamma) = (read(Working::Linear), read(Working::GammaSrgb));
-    let (write_linear, write_gamma) = (
-        write(&canvas_linear),
-        write(&canvas_gamma),
-    );
+    let (write_linear, write_gamma) = (write(&canvas_linear), write(&canvas_gamma));
 
-    println!("{:<34} {:>11} {:>13} {:>10}", "one pass over one frame", "linear", "gamma_srgb", "transfer");
+    println!(
+        "{:<34} {:>11} {:>13} {:>10}",
+        "one pass over one frame", "linear", "gamma_srgb", "transfer"
+    );
     println!("{}", "-".repeat(72));
     println!(
         "{:<34} {:>9.2}ms {:>11.2}ms {:>9.2}ms",
@@ -284,16 +326,20 @@ fn verify(dir: PathBuf) {
     let name = format!("src_{w}x{h}.mkv");
     make_source(&root, &name, 72, w, h);
 
-    let key = |at: i64, value: f64| KeyValue { at: Frame(at), value };
-    let curve = |interp: Interp, keys: Vec<KeyValue>| {
-        Curve::new(Timebase::Timeline, interp, keys)
+    let key = |at: i64, value: f64| KeyValue {
+        at: Frame(at),
+        value,
     };
+    let curve = |interp: Interp, keys: Vec<KeyValue>| Curve::new(Timebase::Timeline, interp, keys);
 
     let mut first = clip_on(0, 72, 0);
     first.filters.push(Filter::Motion(Motion {
         x: Some(curve(Interp::Linear, vec![key(0, -12.0), key(72, 14.0)])),
         y: Some(curve(Interp::Linear, vec![key(0, 6.0), key(72, -9.0)])),
-        scale: Some(curve(Interp::Linear, vec![key(0, 1.0), key(36, 1.45), key(72, 1.0)])),
+        scale: Some(curve(
+            Interp::Linear,
+            vec![key(0, 1.0), key(36, 1.45), key(72, 1.0)],
+        )),
         rotate: Some(curve(Interp::Linear, vec![key(0, 0.0), key(72, 23.5)])),
         crop: None,
     }));
@@ -414,7 +460,16 @@ fn composite_parts(raw: &RawFrame, w: u32, h: u32, iterations: u64, trials: u64)
     // Warm the caches and the branch predictors; the first pass pays for pages
     // that are not the code under test.
     for _ in 0..4 {
-        step(raw, &mut scratch, &mut placed, &mut canvas, &transform, &setting, paint, picture);
+        step(
+            raw,
+            &mut scratch,
+            &mut placed,
+            &mut canvas,
+            &transform,
+            &setting,
+            paint,
+            picture,
+        );
     }
 
     let total = timed(trials, || {
@@ -519,6 +574,153 @@ fn step(
 }
 
 // ===========================================================================
+// Worker count
+// ===========================================================================
+
+/// How much of a frame's cost the worker count removes.
+///
+/// Every row is the same pull loop the delivery path runs, over the same fixture
+/// at the same size: the only thing that differs between two rows is the worker
+/// count. **The decode subprocess is in both arms**, which dilutes the speedup
+/// rather than inventing it — this is what a frame costs end to end, not what
+/// the parallelisable part of it costs, and the composite-only figure is the
+/// stage table's. The serial part is what the efficiency column shows: it is the
+/// fraction of the one-worker frame the workers did *not* remove, and it is the
+/// ceiling no number of workers gets past.
+///
+/// The one-worker arm is re-measured beside every row rather than once at the top
+/// of the sweep. This machine has intermittent desktop contention, and a baseline
+/// taken a minute before the row it is compared against is a measurement of a
+/// different machine; interleaving the two arms is what makes a ratio mean
+/// anything. `best_of` then keeps the *minimum* of each arm, because on a noisy
+/// machine the fastest honest sample is the one least distorted by the noise.
+fn threads_sweep(dir: &Path, trials: u64) {
+    let frames = 120u64;
+    let (w, h) = CANVAS;
+    println!("\n================ worker count, {w}x{h}, {frames} frames ================");
+    let root = dir.join("threads");
+    let _ = std::fs::create_dir_all(&root);
+    let name = format!("src_{w}x{h}.mkv");
+    make_source(&root, &name, 30, w, h);
+    let film = film_for(&name, w, h, 30, 1);
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    println!(
+        "{logical} logical processors; minimum of {trials} trials; the one-worker arm is \
+         re-measured on every row"
+    );
+    println!(
+        "\n{:<9} {:>10} {:>10} {:>12} {:>18}",
+        "workers", "ms/frame", "speedup", "efficiency", "not parallelised"
+    );
+    println!("{}", "-".repeat(64));
+    for workers in [1usize, 2, 3, 4, 6, 8, 10, 12, 14, 16, 20] {
+        let threads = Threads::new(workers).expect("a worker count");
+        let single = best_of(trials, || {
+            time(|| render_once(&root, &film, frames, w, h, Threads::one()))
+        });
+        let many = if workers == 1 {
+            single
+        } else {
+            best_of(trials, || {
+                time(|| render_once(&root, &film, frames, w, h, threads))
+            })
+        };
+        let speedup = single.as_secs_f64() / many.as_secs_f64().max(1e-9);
+        println!(
+            "{workers:<9} {:>10.2} {:>9.2}x {:>11.0}% {:>17.0}%",
+            many.as_secs_f64() * 1000.0 / frames as f64,
+            speedup,
+            100.0 * speedup / workers as f64,
+            100.0 * (1.0 - 1.0 / speedup)
+        );
+    }
+    println!("{}", "-".repeat(64));
+    println!("'not parallelised' is the fraction of the one-worker frame still there at the");
+    println!("end: the decode subprocess, the encoder's write boundary, and the frame loop");
+    println!("itself. It is why no row reaches 100% efficiency and why adding workers past");
+    println!("the point where the composite is a small share of a frame buys nothing.");
+
+    // Delivery end to end, the two arms only, because that is the number a caller
+    // waits on and it is the one the composite's share of it is smallest in. The
+    // write boundary is three more `powf` a pixel on the way out and it is
+    // sequential, so delivery moves less than the pull loop does -- by exactly
+    // the amount that write boundary is worth.
+    let mut delivery: Vec<(usize, f64)> = Vec::new();
+    for workers in [1usize, Threads::available().get()] {
+        let threads = Threads::new(workers).expect("a worker count");
+        let elapsed = best_of(trials, || {
+            time(|| delivery_once(&root, &film, frames, w, h, "sweep.mp4", threads))
+        });
+        delivery.push((workers, elapsed.as_secs_f64() * 1000.0 / frames as f64));
+    }
+    println!("\ndelivery, render plus encode, {frames} frames:");
+    for (workers, ms) in &delivery {
+        println!("  {workers:>3} workers: {ms:>8.2} ms/frame");
+    }
+    let speedup = delivery[0].1 / delivery[delivery.len() - 1].1;
+    println!(
+        "  speedup {speedup:.2}x on {} workers",
+        delivery[delivery.len() - 1].0
+    );
+}
+
+/// Where the parallel path stops paying for its threads.
+///
+/// The same two arms — one worker and twenty — over the same film at each height.
+/// The decode subprocess is in both, so what the ratio shows is the composite, and
+/// the height at which the many-worker arm stops winning is the height at which a
+/// band of rows is worth less than the thread carrying it.
+///
+/// That height is what `parallel::MIN_ROWS_PER_BAND` encodes, so it is measured
+/// rather than chosen: the constant should be the smallest band the parallel path
+/// still wins on, and if the table disagrees with the constant, the constant is
+/// what is wrong.
+fn threshold_sweep(dir: &Path, trials: u64) {
+    let w = 640u32;
+    let frames = 60u64;
+    let many = Threads::new(20).expect("a worker count");
+    println!(
+        "\n================ where the workers stop paying, {w} wide, {frames} frames ================"
+    );
+    let root = dir.join("threshold");
+    let _ = std::fs::create_dir_all(&root);
+    println!(
+        "{:<8} {:>7} {:>12} {:>13} {:>10} {:>13}",
+        "height", "bands", "1 worker", "20 workers", "speedup", "verdict"
+    );
+    println!("{}", "-".repeat(70));
+    for height in [4u32, 8, 12, 16, 24, 32, 48, 64, 96, 128, 180, 240, 360] {
+        let name = format!("src_{w}x{height}.mkv");
+        make_source(&root, &name, 30, w, height);
+        let film = film_for(&name, w, height, 30, 1);
+        let single = best_of(trials, || {
+            time(|| render_once(&root, &film, frames, w, height, Threads::one()))
+        });
+        let wide = best_of(trials, || {
+            time(|| render_once(&root, &film, frames, w, height, many))
+        });
+        let speedup = single.as_secs_f64() / wide.as_secs_f64().max(1e-9);
+        println!(
+            "{height:<8} {:>7} {:>10.2}ms {:>11.2}ms {:>9.2}x {:>13}",
+            many.bands(height),
+            single.as_secs_f64() * 1000.0 / frames as f64,
+            wide.as_secs_f64() * 1000.0 / frames as f64,
+            speedup,
+            if speedup > 1.02 {
+                "parallel"
+            } else {
+                "sequential"
+            }
+        );
+    }
+    println!("{}", "-".repeat(70));
+    println!("'bands' is what Threads::new(20) makes of that height. A height that gets one");
+    println!("band is one worker whatever was asked for, and that is the sequential line.");
+}
+
+// ===========================================================================
 // The stages
 // ===========================================================================
 
@@ -535,9 +737,7 @@ fn decode_once(root: &Path, layer: &Layer, frames: u64, w: u32, h: u32) {
     )
     .expect("a decoder");
     for i in 0..frames {
-        let frame = decoder
-            .frame_at(Frame(i as i64))
-            .expect("a decoded frame");
+        let frame = decoder.frame_at(Frame(i as i64)).expect("a decoded frame");
         std::hint::black_box(&frame.y_at(0));
     }
     let _ = decoder.finish();
@@ -560,10 +760,11 @@ fn decode_frame(root: &Path, layer: &Layer, w: u32, h: u32) -> RawFrame {
     raw
 }
 
-fn render_once(root: &Path, film: &Film, frames: u64, w: u32, h: u32) {
+fn render_once(root: &Path, film: &Film, frames: u64, w: u32, h: u32, threads: Threads) {
     let plan = Plan::compile(film).expect("a valid plan");
     let view = View::scaled((w, h), Scale::FULL, plan.working);
-    let mut renderer = Renderer::new(plan, root, view, DecodeConfig::default());
+    let mut renderer =
+        Renderer::new(plan, root, view, DecodeConfig::default()).with_threads(threads);
     for frame in renderer
         .frames(Frame(0)..Frame(frames as i64))
         .expect("a window")
@@ -573,12 +774,21 @@ fn render_once(root: &Path, film: &Film, frames: u64, w: u32, h: u32) {
     }
 }
 
-fn delivery_once(root: &Path, film: &Film, frames: u64, w: u32, h: u32, name: &str) {
+fn delivery_once(
+    root: &Path,
+    film: &Film,
+    frames: u64,
+    w: u32,
+    h: u32,
+    name: &str,
+    threads: Threads,
+) {
     let fps: Fps = RATE.parse().expect("a rate");
     let plan = Plan::compile(film).expect("a valid plan");
     let view = View::scaled((w, h), Scale::FULL, plan.working);
     let spec = EncodeSpec::new(w, h, fps);
-    let mut renderer = Renderer::new(plan, root, view, DecodeConfig::default());
+    let mut renderer =
+        Renderer::new(plan, root, view, DecodeConfig::default()).with_threads(threads);
     let out = root.join(name);
     let mut encoder = Encoder::open(&out, &spec).expect("an encoder");
     for frame in renderer
@@ -656,7 +866,12 @@ fn draw_ablation(dir: &Path) {
     let (width, height) = (w as usize, h as usize);
     let pixels = width * height;
     let mut interleaved = vec![0.0f32; pixels * 3];
-    to_working(&raw, SourceColour::default(), Working::Linear, &mut interleaved);
+    to_working(
+        &raw,
+        SourceColour::default(),
+        Working::Linear,
+        &mut interleaved,
+    );
     // `Placed::split_into_planes` de-interleaves once into three planes; the
     // planes are private, so this makes its own copies of the same layout.
     let mut planes = [
@@ -711,14 +926,28 @@ fn draw_ablation(dir: &Path) {
         std::hint::black_box(&out);
     };
 
-    println!("{:<40} {:>10} {:>12}", "loop body", "ms/frame", "share of full");
+    println!(
+        "{:<40} {:>10} {:>12}",
+        "loop body", "ms/frame", "share of full"
+    );
     println!("{}", "-".repeat(66));
     let a = time(|| run(true, 0)).as_secs_f64() * 1000.0 / frames as f64;
     let b = time(|| run(true, 1)).as_secs_f64() * 1000.0 / frames as f64;
     let c = time(|| run(true, 3)).as_secs_f64() * 1000.0 / frames as f64;
-    println!("{:<40} {a:>10.2} {:>11.1}%", "geometry only (no sampling)", a / c * 100.0);
-    println!("{:<40} {b:>10.2} {:>11.1}%", "geometry + 1 channel tap", b / c * 100.0);
-    println!("{:<40} {c:>10.2} {:>11.1}%", "geometry + 3 channel taps (full)", 100.0);
+    println!(
+        "{:<40} {a:>10.2} {:>11.1}%",
+        "geometry only (no sampling)",
+        a / c * 100.0
+    );
+    println!(
+        "{:<40} {b:>10.2} {:>11.1}%",
+        "geometry + 1 channel tap",
+        b / c * 100.0
+    );
+    println!(
+        "{:<40} {c:>10.2} {:>11.1}%",
+        "geometry + 3 channel taps (full)", 100.0
+    );
     println!("{}", "-".repeat(66));
     println!(
         "geometry math          {:>8.2} ms/frame ({:>5.1}% of the full loop)",
@@ -774,8 +1003,14 @@ fn draw_ablation(dir: &Path) {
         / frames as f64;
     println!("{}", "-".repeat(66));
     println!("the real geom::draw             {real:>8.2} ms/frame");
-    println!("  its pixel loop (ablation)     {c:>8.2} ms/frame ({:>5.1}%)", c / real * 100.0);
-    println!("  de-interleave into 3 planes   {split:>8.2} ms/frame ({:>5.1}%)", split / real * 100.0);
+    println!(
+        "  its pixel loop (ablation)     {c:>8.2} ms/frame ({:>5.1}%)",
+        c / real * 100.0
+    );
+    println!(
+        "  de-interleave into 3 planes   {split:>8.2} ms/frame ({:>5.1}%)",
+        split / real * 100.0
+    );
     println!(
         "  the rest (clear + place)      {:>8.2} ms/frame ({:>5.1}%)",
         real - c - split,
@@ -792,8 +1027,13 @@ fn draw_ablation(dir: &Path) {
 // ===========================================================================
 
 fn area_sweep(dir: &Path) {
-    println!("\n================ cost vs canvas area (composite only, no subprocess) ================");
-    println!("{:<12} {:>10} {:>8} {:>12} {:>12}", "canvas", "pixels", "x area", "ms/frame", "Mpix/s");
+    println!(
+        "\n================ cost vs canvas area (composite only, no subprocess) ================"
+    );
+    println!(
+        "{:<12} {:>10} {:>8} {:>12} {:>12}",
+        "canvas", "pixels", "x area", "ms/frame", "Mpix/s"
+    );
     let frames = 90u64;
     let mut base: Option<f64> = None;
     for (w, h) in [(160u32, 90u32), (320, 180), (640, 360), (1280, 720)] {
@@ -815,7 +1055,9 @@ fn area_sweep(dir: &Path) {
             per_frame / first
         );
     }
-    println!("(a linear cost would make ms/frame grow with area; a fixed per-frame cost would not move)");
+    println!(
+        "(a linear cost would make ms/frame grow with area; a fixed per-frame cost would not move)"
+    );
 }
 
 fn frames_sweep(dir: &Path) {
@@ -844,7 +1086,10 @@ fn frames_sweep(dir: &Path) {
 
 fn layers_sweep(dir: &Path) {
     println!("\n================ cost vs layer count (640x360, 90 frames) ================");
-    println!("{:<8} {:>12} {:>12} {:>14}", "layers", "ms/frame", "vs 1 layer", "Mpix/s");
+    println!(
+        "{:<8} {:>12} {:>12} {:>14}",
+        "layers", "ms/frame", "vs 1 layer", "Mpix/s"
+    );
     let (w, h) = CANVAS;
     let pixels = (w as u64) * (h as u64);
     let frames = 90u64;
@@ -855,7 +1100,7 @@ fn layers_sweep(dir: &Path) {
     let mut base: Option<f64> = None;
     for layers in 1..=3usize {
         let film = film_for(&name, w, h, frames as i64, layers);
-        let per_frame = time(|| render_once(&root, &film, frames, w, h))
+        let per_frame = time(|| render_once(&root, &film, frames, w, h, Threads::default()))
             .as_secs_f64()
             * 1000.0
             / frames as f64;
@@ -918,14 +1163,30 @@ fn peak_working_set(dir: &Path) {
     let source = make_source(&root, &name, frames as u32, w, h);
     let exe = std::env::current_exe().expect("this example binary");
     let output = Command::new(exe)
-        .args(["child", &root.display().to_string(), &source.display().to_string(), &frames.to_string()])
+        .args([
+            "child",
+            &root.display().to_string(),
+            &source.display().to_string(),
+            &frames.to_string(),
+        ])
         .output()
         .expect("the example can re-run itself");
     let text = String::from_utf8_lossy(&output.stdout);
-    match text.lines().find_map(|l| l.find("PEAK_BYTES=").map(|at| &l[at + "PEAK_BYTES=".len()..])) {
+    match text.lines().find_map(|l| {
+        l.find("PEAK_BYTES=")
+            .map(|at| &l[at + "PEAK_BYTES=".len()..])
+    }) {
         Some(line) => {
-            let bytes: u64 = line.split_whitespace().next().unwrap_or(line).parse().unwrap_or(0);
-            println!("{frames} frames at {w}x{h}: {:.1} MB peak working set", bytes as f64 / 1048576.0);
+            let bytes: u64 = line
+                .split_whitespace()
+                .next()
+                .unwrap_or(line)
+                .parse()
+                .unwrap_or(0);
+            println!(
+                "{frames} frames at {w}x{h}: {:.1} MB peak working set",
+                bytes as f64 / 1048576.0
+            );
         }
         None => {
             println!("child reported no peak; its output was:\n{text}");
@@ -941,9 +1202,21 @@ fn child(args: &[String]) {
     let source = PathBuf::from(&args[1]);
     let frames: i64 = args[2].parse().expect("a frame count");
     let (w, h) = CANVAS;
-    let name = source.file_name().expect("a file name").to_string_lossy().into_owned();
+    let name = source
+        .file_name()
+        .expect("a file name")
+        .to_string_lossy()
+        .into_owned();
     let film = film_for(&name, w, h, frames, 1);
-    delivery_once(&root, &film, frames as u64, w, h, "peak.mp4");
+    delivery_once(
+        &root,
+        &film,
+        frames as u64,
+        w,
+        h,
+        "peak.mp4",
+        Threads::default(),
+    );
     println!("PEAK_BYTES={}", peak_working_set_bytes());
 }
 
@@ -965,7 +1238,13 @@ fn peak_working_set_bytes() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").expect("procfs is readable");
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmHWM:") {
-            return rest.trim().trim_end_matches("kB").trim().parse::<u64>().expect("kB") * 1024;
+            return rest
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse::<u64>()
+                .expect("kB")
+                * 1024;
         }
     }
     panic!("no VmHWM in /proc/self/status");
@@ -978,7 +1257,8 @@ fn peak_working_set_bytes() -> u64 {
 fn bench_dir() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/throughput");
     std::fs::create_dir_all(&dir).expect("bench dir is creatable inside the project");
-    dir.canonicalize().expect("the bench dir exists once created")
+    dir.canonicalize()
+        .expect("the bench dir exists once created")
 }
 
 fn time<T>(mut body: impl FnMut() -> T) -> Duration {
@@ -1027,8 +1307,20 @@ fn make_source(dir: &Path, name: &str, frames: u32, w: u32, h: u32) -> PathBuf {
     let lavfi = format!("testsrc2=size={w}x{h}:rate={RATE}:duration={seconds:.6}");
     let status = Command::new(film_exec::tool_path("ffmpeg").expect("ffmpeg"))
         .args([
-            "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", &lavfi,
-            "-frames:v", &frames.to_string(), "-c:v", "ffv1", "-pix_fmt", "yuv420p",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            &lavfi,
+            "-frames:v",
+            &frames.to_string(),
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "yuv420p",
             &path.display().to_string(),
         ])
         .status()
@@ -1044,26 +1336,24 @@ fn film_for(name: &str, w: u32, h: u32, frames: i64, layers: usize) -> Film {
     let mut film = Film::new("throughput", fps, w, h);
     film.assets.push(asset(name, fps, w, h, frames));
     film.tracks = (0..layers)
-        .map(|i| {
-            Track {
-                id: format!("V{i}"),
-                kind: TrackKind::Video,
-                muted: false,
-                clips: vec![Clip {
-                    id: format!("c{i}"),
-                    asset: "a".to_string(),
-                    src_in: Frame(0),
-                    src_out: Frame(frames),
-                    at: Frame(0),
-                    speed: 1.0,
-                    speed_curve: None,
-                    transition_in: None,
-                    filters: Vec::new(),
-                    caption: None,
-                    intent: None,
-                    evidence: None,
-                }],
-            }
+        .map(|i| Track {
+            id: format!("V{i}"),
+            kind: TrackKind::Video,
+            muted: false,
+            clips: vec![Clip {
+                id: format!("c{i}"),
+                asset: "a".to_string(),
+                src_in: Frame(0),
+                src_out: Frame(frames),
+                at: Frame(0),
+                speed: 1.0,
+                speed_curve: None,
+                transition_in: None,
+                filters: Vec::new(),
+                caption: None,
+                intent: None,
+                evidence: None,
+            }],
         })
         .collect();
     film

@@ -169,12 +169,12 @@ E025  tracks[0].clips[1].at
 crates/
   film-ir      IR 数据模型 + 帧时间 + 结构校验 + JSON Schema 导出
   film-media   ffprobe/ffmpeg 封装：媒体信息、镜头检测、音频事件、contact-sheet
-  film-render  IR -> filter_complex 编译；plan（不渲染，只出参数）
+  film-exec    IR -> 节点图 -> 帧级合成与渲染（自写合成器；ffmpeg 只做编解码与色彩转换）
   film-gate    确定性质量门
   film-cli     clap 命令面，全部支持 --json
 ```
 
-依赖方向单向：`cli -> {render, gate, media} -> ir`。
+依赖方向单向：`cli -> {exec, gate, media} -> ir`。
 
 ## 测试
 
@@ -182,15 +182,41 @@ crates/
 cargo test
 ```
 
-223 个测试。设计原则：每个曾经出过的 bug 都要有一个回归测试钉住它
-（NTSC 时码基数、`speed: 1.0` JSON 往返归零、转场重叠语义、`-encoders` 列偏移、
-编码器质量参数串族、`blackdetect` 像素阈值误入比例槽、`Clip.speed` 声明但未生效、
-`setpts` 必须早于 `fps`、B 样条塌成阶梯、帧序列模式丢前缀、不补零序列被窄化成固定宽度）。
+511 个测试。设计原则：每个曾经出过的 bug 都要有一个回归测试钉住它。
+下面这些是**现行内核**真正钉住的回归，每一个都是被实测找出来的，不是看代码看出来的：
+
+| 回归 | 现在由谁钉住 |
+|---|---|
+| `speed: 1.0` 在 JSON 往返里塌成零 | `plan.rs::a_plan_round_trips_through_json` |
+| 转场重叠算术：240 + 240 − 24 = 456 帧，不是 480 | `transitions.rs::a_twenty_four_frame_dissolve_between_two_240_frame_clips_is_456_frames` |
+| NTSC 时基是 `1001/24000` 这个有理数，不是 `1/23.976` | `numeric.rs::frame_timebase_is_the_exact_rational_and_never_a_decimal` |
+| image2 编号空洞渲染出短片，退出码 0 | `sequences.rs::a_hole_in_the_used_range_is_refused_by_name` |
+| push-in 不先裁掉溢出，重采样把重采样本身又做了一遍 | `geometry.rs::a_push_in_crops_its_overflow_instead_of_refitting` |
+| 增益曲线按采样序号取值，而不是按采样所在的那一帧 | `audio_automation.rs::a_sample_belongs_to_the_frame_it_starts_in` |
+| WSOLA 的相关搜索依赖上一帧的位置，音高偏了 46 音分 | `audio_speed.rs::pitch_is_preserved_where_a_resampler_would_have_shifted_it` |
+| 写出的文件必须正好是 plan 承诺的那些帧，一帧不多一帧不少 | `range_identity.rs::a_render_writes_a_real_file_with_the_frames_the_plan_promised` |
+| libass 丢掉字幕主色的 alpha 字节 | `caption_pixels.rs::an_outline_colours_alpha_is_drawn_and_a_transparent_one_is_not` |
+| 内存测试只断言「差值」，于是两端都漏掉了 52 倍的回归 | `memory.rs::peak_memory_does_not_grow_with_film_length`（同时断言斜率与绝对上限） |
 
 ## 设计文档
 
-`.agents/SPEC.md` 是唯一事实来源：不可动摇约束 C1–C11、质量门判据、动画与帧序列规格、验收标准与实测状态。
+`.agents/SPEC.md` 是唯一事实来源：不可动摇约束 C1–C8、C11、C13–C16
+（C10、C12 已作废）、质量门判据、IR 形态、复杂度契约、验收标准与实测状态。
 `AGENTS.md` 记录 agent 协作约定。
+
+`docs/decisions/` 是架构决策记录，五篇：
+
+| # | 决策 | 驱动它的实测 |
+|---|---|---|
+| 0001 | 我们自己合成画面，ffmpeg 永不求值几何 | `scale` 里的 `n` 与 `t` 冻结；image2 静默截断且退出码 0 |
+| 0002 | 内核拉取式求值，内存与片长无关 | 一部 4 分钟影片 7813 MB；200 帧与 3200 帧都是 5.6 MB |
+| 0003 | 音频在 f64 采样域混合，不在 filtergraph 里 | `amix` 归一化造成 +37.9 dB 斜坡；11 ms 音画漂移 |
+| 0004 | ffmpeg 只是编解码器与色彩转换器 | 静默的格式重协商丢掉 alpha；`auto` 色度采样位置 |
+| 0005 | libass 光栅化字幕，我们合成结果 | libass 是静态链接的、无法 FFI 调用；三次静默字幕失败 |
+
+每一篇都记录**驱动它的实测**与它付出的代价，而不是只写下结论；
+与具体机器相关的数字（墙钟吞吐、争用下的峰值工作集）在记录里会写明是哪台机器。
+设计约束的所在地是 `crates/*/tests/`：文档引用测试，测试不引用文档。
 
 ## License
 

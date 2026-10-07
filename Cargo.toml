@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     "crates/film-ir",
     "crates/film-media",
-    "crates/film-render",
     "crates/film-exec",
     "crates/film-gate",
     "crates/film-cli",
@@ -20,7 +19,6 @@ repository = "https://github.com/film-lang/film-lang"
 [workspace.dependencies]
 film-ir = { path = "crates/film-ir", version = "0.1.0" }
 film-media = { path = "crates/film-media", version = "0.1.0" }
-film-render = { path = "crates/film-render", version = "0.1.0" }
 film-exec = { path = "crates/film-exec", version = "0.1.0" }
 film-gate = { path = "crates/film-gate", version = "0.1.0" }
 

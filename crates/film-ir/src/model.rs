@@ -242,12 +242,12 @@ impl Transition {
             | Self::FadeFromBlack { .. } => Ok(()),
             Self::Wipe { .. } => Err(
                 "transition `wipe` is in the schema but not implemented in v0.1. \
-                 Use `dissolve` instead, or extend film-render."
+                 Use `dissolve` instead, or extend film-exec."
                     .to_string(),
             ),
             Self::DipToColor { .. } => Err(
                 "transition `dip_to_color` is in the schema but not implemented in v0.1. \
-                 Model it as a `dissolve` to a black clip on a separate track, or extend film-render."
+                 Model it as a `dissolve` to a black clip on a separate track, or extend film-exec."
                     .to_string(),
             ),
         }

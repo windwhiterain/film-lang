@@ -367,7 +367,7 @@ impl Transform {
         into.transpose_rows(layer, picture);
         let height = into.height;
         let mut surface = into
-            .surface_bands(&[0..height])
+            .surface_bands(std::slice::from_ref(&(0..height)))
             .pop()
             .expect("one row range is one band");
         let covered = draw.rows(&mut surface, &(0..height));
@@ -502,6 +502,45 @@ impl Placement {
     /// are subtracted together because the pivot's own image sits at
     /// `pivot + pan`: a pan translates the finished picture, so the two move as
     /// one.
+    ///
+    /// # ⚠ This and `bbox` are two different placement models, and they disagree
+    ///
+    /// [`Placement::bbox`] centres the *scaled content* on the canvas, while this
+    /// mapping scales about the *pivot* and treats the pivot's own source
+    /// coordinate as its canvas coordinate. The two differ by `(1 - s) * pivot` —
+    /// which is **zero when the scale is one and the picture is the canvas's
+    /// size**, and grows from there.
+    ///
+    /// Measured, for a 4x2 picture on an 8x4 canvas at scale 1.0:
+    ///
+    /// | | |
+    /// |---|---|
+    /// | `bbox` | `{x: 2, y: 1, w: 4, h: 2}` — correctly centred |
+    /// | `region` | `{x: 1, y: 0, w: 6, h: 4}` — the box grown by one, as documented |
+    /// | covered pixels | rows 0..1, columns 1..3 — 6 of them |
+    ///
+    /// So the picture is painted in the top-left corner, displaced by
+    /// `(-1, -1)` from the box that reports it, and its right column is then
+    /// clipped away by a region computed from the correct box. `region`'s one-pixel
+    /// halo is **not** the cause: it is deliberate and documented, and a generous
+    /// rectangle can only cost a look at a pixel that is then rejected.
+    ///
+    /// ## Why it is still here
+    ///
+    /// Choosing between the models is not a typo fix. `numeric::Finish`'s own doc
+    /// says a frame smaller than the canvas is centred, which is the `bbox` model;
+    /// but `tests/geometry.rs` pins the other one in the same test bodies —
+    /// `a_named_pivot_is_the_pivot_that_is_used` asserts `bbox.x == -200`
+    /// (centred) and a bar edge of `160` (pivot) at once, and
+    /// `a_rotation_turns_counter_clockwise_about_the_pivot` says "the bottom-left
+    /// of the box" while expecting the middle-left. The push-in recipe is
+    /// affected too: today a 200x100 window at 2.0 on a 400x200 canvas is a
+    /// magnification *centred* with smeared edges, where "a magnification of real
+    /// source pixels filling the canvas" would be 2x about the window's origin.
+    ///
+    /// One of those is what the project wants and the other is not, and the
+    /// choice moves every cropped, scaled and zoomed render. It is recorded here
+    /// rather than settled by the agent that found it.
     pub fn preimage(&self, x: f32, y: f32) -> (f32, f32) {
         let dx = x - self.pivot.x - self.pan.x;
         let dy = y - self.pivot.y - self.pan.y;
@@ -551,6 +590,25 @@ impl Placement {
 }
 
 /// What one draw call wrote.
+///
+/// # Which of these two rectangles is the truth
+///
+/// **`covered` is. `bbox` is not, and for a box smaller than the canvas the two
+/// disagree.** The pixels this draw wrote are the `covered` mask, `covered` counts
+/// them, and [`Placed::is_fully_covered`] reads the mask. `bbox` reports where the
+/// box *should* be centred on the canvas, which today the sampling does not
+/// agree with — see the note on [`Placement::preimage`], which has the measured
+/// numbers and the two candidate models. A caller reasoning about coverage must
+/// use `covered`; a caller reasoning about where the layer is *going* is reading
+/// `bbox`, which is a placement decision rather than a report of one.
+///
+/// A caller should not have to know that, and fixing it moves every cropped,
+/// scaled and zoomed render, so it is stated here rather than left to be
+/// discovered from a one-pixel seam.
+///
+/// `region` is the one rectangle that is authoritative about *itself*: it is the
+/// loop bound, grown by one pixel so a fractional pan cannot fall outside it, and
+/// it is never smaller than the pixels the draw wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Drawn {
     /// The canvas pixels examined.
@@ -711,7 +769,7 @@ impl Placed {
             // other split in this crate differs by that same factor and nothing
             // else, and getting it wrong is a stride bug rather than a wrong
             // answer — it walks off the end of the band.
-            let pixels = range.len() as usize * width as usize;
+            let pixels = range.len() * width as usize;
             let (rgb, tail) = rgb_rest.split_at_mut(pixels * 3);
             let (covered, tail_covered) = covered_rest.split_at_mut(pixels);
             out.push(Surface {

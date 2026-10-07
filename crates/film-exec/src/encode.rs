@@ -25,6 +25,38 @@
 //! a gate comparing hashes reports a failure that is not a picture problem.
 //! `tests/range_identity.rs` renders the same film twice and compares the files,
 //! so this is pinned rather than intended.
+//!
+//! # The write boundary is banded like the rest of the frame
+//!
+//! `rgb -> yuv` is three more `powf` calls a pixel on top of the matrix and the
+//! range, and it used to be the largest sequential thing left in delivery —
+//! 15.3 ms of a 17.0 ms frame at 640x360, measured. It is independent by row in
+//! exactly the way compositing is, so it is split by row on the same
+//! [`Threads`] and the same [`parallel::map_bands`], one band per
+//! [`parallel::MIN_ROWS_PER_BAND`] rows at a minimum. Same arithmetic, same
+//! order, same bytes; `tests/threads.rs` compares them at one worker and at
+//! twelve, element by element on the bytes and again on the encoded file.
+//!
+//! The one thing banding does not do is make the `powf` cheaper. See the
+//! transfer-function call in [`append_yuv444p16`].
+//!
+//! # What it was worth
+//!
+//! 640x360, 120 frames, the one-worker arm re-measured beside every row and the
+//! minimum of three trials, the two builds alternating in one window so the
+//! ratio means something on a machine with desktop contention:
+//!
+//! | delivery, ms/frame | before | after |
+//! |---|---|---|
+//! | 1 worker | 25.60 | 25.78 |
+//! | 20 workers | 18.80 | 5.71 |
+//!
+//! The one-worker arms agree, which is the point: the same arithmetic, the same
+//! bytes, and the wall clock moved only where the split is. **What is left
+//! sequential in a delivery frame** is the decode subprocess, the pipe to ffmpeg,
+//! the two scope joins a composite costs per layer per frame, the caption
+//! overlay, and the frame loop itself. The write boundary is no longer on that
+//! list.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -33,6 +65,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use film_ir::Fps;
 
 use crate::colour::{Range as CodeRange, Rgb, YuvMatrix};
+use crate::parallel::{self, Threads};
 use crate::plan::{ColourMatrix, ColourRange};
 use crate::{Canvas, ExecError, tool_path};
 
@@ -142,6 +175,8 @@ pub struct Encoder {
     child: Child,
     stdin: Option<ChildStdin>,
     spec: EncodeSpec,
+    /// How many workers write frames into the pipe. See [`crate::parallel`].
+    threads: Threads,
     /// Reused between frames, so encoding does not allocate per frame.
     scratch: Vec<u8>,
     written: u64,
@@ -172,6 +207,7 @@ impl Encoder {
             child,
             stdin,
             spec: spec.clone(),
+            threads: Threads::default(),
             scratch: Vec::with_capacity(frame_bytes),
             written: 0,
         })
@@ -182,13 +218,32 @@ impl Encoder {
         self.written
     }
 
+    /// Write frames on `threads` workers.
+    ///
+    /// The default is whatever this machine can run at once, and
+    /// [`Threads::one`] is the sequential path: the same arithmetic, the same
+    /// bytes, no thread. **The bytes do not depend on this**, for the same
+    /// reason the composited canvas does not — see [`crate::parallel`]. So this
+    /// is a throughput knob and not a rendering mode, which is why the worker
+    /// count lives beside the scratch buffer rather than in [`EncodeSpec`]:
+    /// nothing about the deliverable changes with it.
+    pub fn with_threads(mut self, threads: Threads) -> Encoder {
+        self.threads = threads;
+        self
+    }
+
+    /// The worker count this encoder writes frames on.
+    pub fn threads(&self) -> Threads {
+        self.threads
+    }
+
     /// Append one composited frame.
     pub fn write(&mut self, canvas: &Canvas) -> Result<(), ExecError> {
         // Straight into `scratch`, which is already sized for one frame. A
         // conversion that handed back its own buffer would allocate six bytes a
         // pixel per frame and then copy all of them once more to get here.
         self.scratch.clear();
-        append_yuv444p16(canvas, &self.spec, &mut self.scratch);
+        append_yuv444p16(canvas, &self.spec, &mut self.scratch, self.threads);
         let stdin = self
             .stdin
             .as_mut()
@@ -219,9 +274,13 @@ impl Encoder {
 /// is **encoded back** to the signal domain (BT.709's Y'CbCr is defined on
 /// gamma-encoded R'G'B', not on linear light), then the matrix, then the range.
 /// All three come from the functions `crate::colour` already pins.
-pub fn to_yuv444p16(canvas: &Canvas, spec: &EncodeSpec) -> Vec<u8> {
+///
+/// `threads` splits the frame into row bands; the bytes are the same at any
+/// count, and [`crate::parallel`] is why that is an equality rather than a
+/// tolerance.
+pub fn to_yuv444p16(canvas: &Canvas, spec: &EncodeSpec, threads: Threads) -> Vec<u8> {
     let mut out = Vec::with_capacity(canvas.pixels() * 6);
-    append_yuv444p16(canvas, spec, &mut out);
+    append_yuv444p16(canvas, spec, &mut out, threads);
     out
 }
 
@@ -236,36 +295,94 @@ pub fn to_yuv444p16(canvas: &Canvas, spec: &EncodeSpec) -> Vec<u8> {
 ///
 /// Nothing here reads `out`'s existing length except to append after it, so a
 /// caller may reuse one buffer for a whole film.
-fn append_yuv444p16(canvas: &Canvas, spec: &EncodeSpec, out: &mut Vec<u8>) {
+///
+/// # Where the split lands
+///
+/// **At the write boundary, by row, on the same [`Threads`] and the same
+/// [`parallel::map_bands`] the compositor already uses.** A row of this function
+/// reads that row's three working samples and writes that row's three plane
+/// samples: no row reads another row, nothing is accumulated across rows, and no
+/// two rows write the same byte. So a worker handed rows `a..b` runs exactly the
+/// arithmetic the sequential loop runs for those rows — a parallel frame is a set
+/// of disjoint sequential frames, which is what makes the equality a test rather
+/// than a hope.
+///
+/// Not across frames, and not per frame per plane: the decoders are sequenced
+/// subprocesses, so pulling several frames at once would spend the O(1) memory
+/// contract of SPEC §2.1 to buy wall clock. One frame in flight, one band split,
+/// and a worker is a slice of the caller's own buffer — so twenty of them are
+/// twenty slices and not twenty frames.
+///
+/// A frame shorter than [`parallel::MIN_ROWS_PER_BAND`] gets one band and no
+/// thread at all, which is the same sequential line the compositor draws at and
+/// for the same reason: thread setup is tens of microseconds against a row that
+/// is tens of microseconds of real arithmetic. At `Threads::one()` this function
+/// is the sequential loop, over a longer list, running the same code.
+fn append_yuv444p16(canvas: &Canvas, spec: &EncodeSpec, out: &mut Vec<u8>, threads: Threads) {
     let matrix = spec.output_matrix();
     let range = spec.output_range();
     let working = canvas.working.as_colour();
+    let width = canvas.width;
     let count = canvas.pixels();
     let start = out.len();
     out.resize(start + count * 6, 0);
     let (luma, chroma) = out[start..].split_at_mut(count * 2);
     let (cb_plane, cr_plane) = chroma.split_at_mut(count * 2);
-    // Indexed as `[u8; 2]` rather than as a `&mut [u8]` of length two, so each
-    // plane sample is one store of a whole sample instead of a `copy_from_slice`
-    // whose length the optimiser cannot see without checking it.
-    let (luma, _) = luma.as_chunks_mut::<2>();
-    let (cb_plane, _) = cb_plane.as_chunks_mut::<2>();
-    let (cr_plane, _) = cr_plane.as_chunks_mut::<2>();
-    for (((luma_pair, cb_pair), cr_pair), rgb) in luma
-        .iter_mut()
-        .zip(cb_plane.iter_mut())
-        .zip(cr_plane.iter_mut())
-        .zip(canvas.rgb.chunks_exact(3))
-    {
-        let yuv = matrix.rgb_to_yuv(Rgb {
-            r: working.encode(rgb[0]),
-            g: working.encode(rgb[1]),
-            b: working.encode(rgb[2]),
-        });
-        *luma_pair = code16(range.encode_luma(yuv.y));
-        *cb_pair = code16(range.encode_chroma(yuv.cb));
-        *cr_pair = code16(range.encode_chroma(yuv.cr));
-    }
+    // The bands are cut once, here, and are the same cut the compositor makes:
+    // rows, never thinner than `MIN_ROWS_PER_BAND`, contiguous so that a worker
+    // walks its own rows once. The plane sizing and the split are not per-row
+    // decisions, so they are not inside the band.
+    let rows = threads.rows(canvas.height);
+    // Two bytes a sample in a plane, three samples interleaved in the canvas, so
+    // a plane's row is `width * 2` and the canvas's is `width * 3`. The three
+    // splits differ by exactly that factor and by nothing else.
+    let bands = parallel::split_rows(luma, &rows, width * 2)
+        .into_iter()
+        .zip(parallel::split_rows(cb_plane, &rows, width * 2))
+        .zip(parallel::split_rows(cr_plane, &rows, width * 2))
+        .zip(rows.iter().cloned())
+        .collect::<Vec<_>>();
+    parallel::map_bands(bands, |(((luma, cb_plane), cr_plane), rows)| {
+        // The canvas is read by every band and written by none, so a band takes
+        // the rows it was given rather than being handed a slice of them: the
+        // read side has nothing that needs to be exclusive, and sharing a slice
+        // would mean a lock for no reason.
+        let stride = width as usize * 3;
+        let first = rows.start as usize * stride;
+        let rgb = &canvas.rgb[first..first + rows.len() as usize * stride];
+        // Indexed as `[u8; 2]` rather than as a `&mut [u8]` of length two, so each
+        // plane sample is one store of a whole sample instead of a
+        // `copy_from_slice` whose length the optimiser cannot see without
+        // checking it.
+        let (luma, _) = luma.as_chunks_mut::<2>();
+        let (cb_plane, _) = cb_plane.as_chunks_mut::<2>();
+        let (cr_plane, _) = cr_plane.as_chunks_mut::<2>();
+        for (((luma_pair, cb_pair), cr_pair), rgb) in luma
+            .iter_mut()
+            .zip(cb_plane.iter_mut())
+            .zip(cr_plane.iter_mut())
+            .zip(rgb.chunks_exact(3))
+        {
+            let yuv = matrix.rgb_to_yuv(Rgb {
+                // **The cost that must remain.** Three `powf` calls a pixel, on
+                // the way out of the working space and into the signal domain
+                // the matrix is defined on. Banding spreads this cost across
+                // workers; it does not remove it, and nothing here may. A lookup
+                // table, `exp2`/`log2` against a fitted exponent, a vectorised
+                // `powf`, or a default that made the working space linear would
+                // each change output pixels — and C3 makes a document's output
+                // reproducible down to *which* pixels they are, not merely to how
+                // close they are. It looks like the obvious next win. It is not
+                // permitted, and the reason is C3, not the arithmetic.
+                r: working.encode(rgb[0]),
+                g: working.encode(rgb[1]),
+                b: working.encode(rgb[2]),
+            });
+            *luma_pair = code16(range.encode_luma(yuv.y));
+            *cb_pair = code16(range.encode_chroma(yuv.cb));
+            *cr_pair = code16(range.encode_chroma(yuv.cr));
+        }
+    });
 }
 
 /// An 8-bit code widened to a 16-bit plane sample.

@@ -129,7 +129,7 @@ fn stage_table(dir: &Path, trials: u64) {
     let parts = composite_parts(&raw, w, h, frames, trials);
     let composite = parts.total;
 
-    let (convert, write) = encode_parts(&root, &film, frames, w, h);
+    let (convert, convert_many, write) = encode_parts(&root, &film, frames, w, h);
 
     let render = best_of(trials, || {
         time(|| render_once(&root, &film, frames, w, h, Threads::default()))
@@ -174,9 +174,10 @@ fn stage_table(dir: &Path, trials: u64) {
     row("  grade::apply_covered", parts.grade, frames, pixels);
     row("  blend::paint_into", parts.blend, frames, pixels);
     println!();
+    row("encode convert only, 1 worker", convert, frames, pixels);
     row(
-        "encode convert only (RGB -> yuv444p16)",
-        convert,
+        "encode convert only, all workers",
+        convert_many,
         frames,
         pixels,
     );
@@ -264,7 +265,10 @@ fn transfer_function_cost(dir: &Path) {
     let write = |canvas: &Canvas| {
         timed(3, || {
             for _ in 0..frames {
-                let bytes = to_yuv444p16(std::hint::black_box(canvas), &spec);
+                // One worker, because what is being compared here is the cost of
+                // the transfer function and not the cost of the split; the split's
+                // own numbers are the two `encode convert` rows of the stage table.
+                let bytes = to_yuv444p16(std::hint::black_box(canvas), &spec, Threads::one());
                 std::hint::black_box(&bytes);
             }
         })
@@ -638,15 +642,18 @@ fn threads_sweep(dir: &Path, trials: u64) {
     }
     println!("{}", "-".repeat(64));
     println!("'not parallelised' is the fraction of the one-worker frame still there at the");
-    println!("end: the decode subprocess, the encoder's write boundary, and the frame loop");
-    println!("itself. It is why no row reaches 100% efficiency and why adding workers past");
-    println!("the point where the composite is a small share of a frame buys nothing.");
+    println!("end: the decode subprocess, and the frame loop itself. This table is the pull");
+    println!("loop, which never encodes, so the write boundary is not in it -- the delivery");
+    println!("arms below are where that shows up. It is why no row reaches 100% efficiency");
+    println!("and why adding workers past the point where the composite is a small share of");
+    println!("a frame buys nothing.");
 
     // Delivery end to end, the two arms only, because that is the number a caller
     // waits on and it is the one the composite's share of it is smallest in. The
-    // write boundary is three more `powf` a pixel on the way out and it is
-    // sequential, so delivery moves less than the pull loop does -- by exactly
-    // the amount that write boundary is worth.
+    // write boundary is three more `powf` a pixel on the way out and it is split
+    // by row on the same workers as the composite, so delivery now moves with the
+    // pull loop rather than less than it. What is left sequential in delivery is
+    // the decode subprocess, the pipe to ffmpeg, and the frame loop itself.
     let mut delivery: Vec<(usize, f64)> = Vec::new();
     for workers in [1usize, Threads::available().get()] {
         let threads = Threads::new(workers).expect("a worker count");
@@ -790,7 +797,11 @@ fn delivery_once(
     let mut renderer =
         Renderer::new(plan, root, view, DecodeConfig::default()).with_threads(threads);
     let out = root.join(name);
-    let mut encoder = Encoder::open(&out, &spec).expect("an encoder");
+    // The same worker count for the pull loop and for the write boundary, which
+    // is what `render_to_file` does: one `Threads` for the whole frame.
+    let mut encoder = Encoder::open(&out, &spec)
+        .expect("an encoder")
+        .with_threads(threads);
     for frame in renderer
         .frames(Frame(0)..Frame(frames as i64))
         .expect("a window")
@@ -801,7 +812,13 @@ fn delivery_once(
     encoder.finish().expect("a finished encode");
 }
 
-fn encode_parts(root: &Path, _film: &Film, frames: u64, w: u32, h: u32) -> (Duration, Duration) {
+fn encode_parts(
+    root: &Path,
+    _film: &Film,
+    frames: u64,
+    w: u32,
+    h: u32,
+) -> (Duration, Duration, Duration) {
     let fps: Fps = RATE.parse().expect("a rate");
     let mut canvas = Canvas::sized(w, h, Working::Linear, Frame(0));
     for (i, v) in canvas.rgb.iter_mut().enumerate() {
@@ -809,10 +826,21 @@ fn encode_parts(root: &Path, _film: &Film, frames: u64, w: u32, h: u32) -> (Dura
     }
     let spec = EncodeSpec::new(w, h, fps);
 
+    // The write boundary at one worker and at every worker, side by side in one
+    // row each, measured in the same table and interleaved by `best_of` so the
+    // ratio means something on a machine with desktop contention.
     let convert = best_of(3, || {
         time(|| {
             for _ in 0..frames {
-                let bytes = to_yuv444p16(std::hint::black_box(&canvas), &spec);
+                let bytes = to_yuv444p16(std::hint::black_box(&canvas), &spec, Threads::one());
+                std::hint::black_box(&bytes);
+            }
+        })
+    });
+    let convert_many = best_of(3, || {
+        time(|| {
+            for _ in 0..frames {
+                let bytes = to_yuv444p16(std::hint::black_box(&canvas), &spec, Threads::default());
                 std::hint::black_box(&bytes);
             }
         })
@@ -831,7 +859,7 @@ fn encode_parts(root: &Path, _film: &Film, frames: u64, w: u32, h: u32) -> (Dura
         })
     });
 
-    (convert, write)
+    (convert, convert_many, write)
 }
 
 // ===========================================================================

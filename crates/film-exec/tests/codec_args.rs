@@ -12,7 +12,7 @@ use std::path::Path;
 
 use film_exec::decode::{decode_args, scale_filter, seek_seconds};
 use film_exec::encode::{encode_args, output_filter, to_yuv444p16};
-use film_exec::{Canvas, DecodeConfig, EncodeSpec, ExecError, Plan, Scale, View, Working};
+use film_exec::{Canvas, DecodeConfig, EncodeSpec, ExecError, Plan, Scale, Threads, View, Working};
 use film_ir::{Frame, TrackKind};
 use support::{clip, film_one_asset, fps, track};
 
@@ -283,8 +283,8 @@ fn the_write_boundary_encodes_the_working_space_before_the_matrix() {
         canvas
     };
     assert_ne!(
-        to_yuv444p16(&flat(Working::Linear), &spec),
-        to_yuv444p16(&flat(Working::GammaSrgb), &spec),
+        to_yuv444p16(&flat(Working::Linear), &spec, Threads::one()),
+        to_yuv444p16(&flat(Working::GammaSrgb), &spec, Threads::one()),
         "the working space must be observable at the write boundary"
     );
 }
@@ -309,7 +309,7 @@ fn the_write_boundary_lands_on_the_range_it_was_told_to_use() {
             canvas
         };
         let luma = |canvas: &Canvas| -> u16 {
-            let bytes = to_yuv444p16(canvas, &spec);
+            let bytes = to_yuv444p16(canvas, &spec, Threads::one());
             u16::from(bytes[0]) | (u16::from(bytes[1]) << 8)
         };
         assert_eq!(

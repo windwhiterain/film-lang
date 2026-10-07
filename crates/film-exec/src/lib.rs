@@ -61,6 +61,8 @@
 //! | [`blend`] | compositing modes, opacity, and the weight a transition puts on a layer |
 //! | [`decode`] | ffmpeg as a codec: subprocess, bounded channel, chroma boundary |
 //! | [`encode`] | ffmpeg as a codec: subprocess, bitexact flags |
+//! | [`captions`] | a caption track as cues and an ASS document |
+//! | [`captions::rasteriser`] | that document as pixels: libass, one overlay per frame |
 //! | [`render`] | the pull loop |
 //! | [`audio`] | the whole sound path in the f64 sample domain, before encoding |
 //! | [`colour`] | what a colour is: working space, matrix, range, siting, resampling |
@@ -77,10 +79,17 @@
 //! and agrees with ffmpeg's `ebur128` — which is the measurement the `loudness`
 //! quality gate runs — to **0.041 LU**.
 //!
-//! Captions are a later phase. This phase renders clips with cuts, dissolves and
-//! fades, animated geometry, colour grading and a complete audio mixdown, and
-//! says loudly what it does not do rather than degrading it quietly — see
-//! [`plan::Plan::notes`] and [`ExecError::Unimplemented`].
+//! Captions are drawn by the same loop as everything else. [`captions`] compiles a
+//! caption track into cues and an ASS document; [`captions::rasteriser`] asks
+//! FFmpeg for one RGBA overlay per timeline frame over a synthetic transparent
+//! source, and `Frames` composites those overlays into the same [`Canvas`], in
+//! the working space, on the frame loop's own clock. FFmpeg is asked to *draw
+//! text* and nothing else — it never sees a clip, never picks a frame and never
+//! writes a picture — so the pull-based model survives, and a film with captions
+//! costs one extra bounded subprocess for a window that has any.
+//!
+//! What this phase does not do is still said loudly rather than degraded quietly
+//! — see [`plan::Plan::notes`] and [`ExecError::Unimplemented`].
 //!
 //! # A transition costs time (SPEC C8)
 //!
@@ -227,6 +236,37 @@ pub enum ExecError {
 
     #[error("no usable video track: every video track is muted or empty")]
     NoVideoTrack,
+
+    // ------------------------------------------------------------- captions
+    /// The caption rasteriser drew fewer frames than the window needs.
+    ///
+    /// Its own variant because FFmpeg will not report it: a filter that was
+    /// configured but produced no frames, a source that ended early and a cue
+    /// whose text draws nothing all exit 0 with a short pipe. The consequence is
+    /// the specific failure this project has already hit once — a caption that
+    /// silently does not appear is indistinguishable from a caption that was
+    /// never in the cut — so the frame that was due is named rather than a black
+    /// rectangle being handed to the encoder as the end of the film.
+    #[error(
+        "the caption rasteriser stopped after timeline frame {produced}, but frame {wanted} \
+         was due: libass drew fewer overlays than the window needs"
+    )]
+    CaptionOverlayShort { produced: Frame, wanted: Frame },
+
+    /// An overlay that is not the canvas's own size.
+    ///
+    /// A caption composited at a different size than the picture under it does
+    /// not match, and cropping it to fit would be the silent version of the same
+    /// defect, so the size check is a refusal.
+    #[error(
+        "a caption overlay is {}x{} and the canvas it is compositing onto is {}x{}: a caption \
+         cannot be scaled onto a canvas",
+        .overlay.0, .overlay.1, .canvas.0, .canvas.1
+    )]
+    CaptionOverlaySize {
+        overlay: (u32, u32),
+        canvas: (u32, u32),
+    },
 
     /// Something this phase does not do, named so the operator is not left to find
     /// it in the output.

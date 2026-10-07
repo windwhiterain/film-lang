@@ -7,21 +7,26 @@
 //! halfway through its own text — and none of them raises anything a gate would
 //! notice.
 //!
-//! The pixels are a separate matter: film-exec drives libass per frame, and
-//! there is no libass shared library on this machine to drive. What is pinned
-//! here is the **document**, which is the complete statement of what libass will
-//! be asked to draw, plus the **frame arithmetic** that decides which frames a
-//! caption covers. See `captions::rasteriser` for the pixel half and the exact
-//! condition under which it is refused.
+//! The pixels are a separate matter, and they are pinned in
+//! `tests/caption_pixels.rs`: what is pinned here is the **document**, which is
+//! the complete statement of what libass will be asked to draw, the **frame
+//! arithmetic** that decides which frames a caption covers, the **window
+//! arithmetic** that rebases those frames onto a range render's origin, and the
+//! **command line** that asks for an overlay rather than for a picture. See
+//! `captions::rasteriser` for the compositor side.
 
 mod support;
 
+use std::path::Path;
+
+use film_exec::ExecError;
+use film_exec::captions::rasteriser::{Rasteriser, Window, raster_args};
 use film_exec::captions::{
     CaptionCue, Captions, alignment, alpha_of, ass_color, ass_time, document, escape_text,
-    parse_rgba, style_line, style_name, style_table,
+    parse_rgba, style_line, style_name, style_table, window_cues,
 };
 use film_ir::{CaptionBody, CaptionPosition, CaptionStyle, Fps, Frame, TrackKind};
-use support::{fps, track};
+use support::{expect_error, fps, track};
 
 fn fps24() -> Fps {
     fps("24")
@@ -625,19 +630,149 @@ fn alignment_maps_to_ass_codes() {
     assert_eq!(alignment(CaptionPosition::Top), 8);
 }
 
-// ---------------------------------------------- the pixels are refused, not skipped
+// ------------------------------------- the window arithmetic, before the pixels
 
 #[test]
-fn rasterising_pixels_is_an_error_rather_than_a_silently_missing_caption() {
-    // There is no libass shared library on this machine, and the project's rule
-    // is that unimplemented means error. A caption that quietly does not appear
-    // is indistinguishable from a caption that was never in the cut, which is
-    // worse than a refused render.
-    let err = film_exec::captions::rasteriser::libass_unavailable("no libass on PATH");
-    let text = err.to_string();
-    assert!(text.contains("libass"), "{text}");
-    assert!(
-        text.contains("subtitles"),
-        "the refusal must say what it is *not* doing and why: {text}"
+fn a_window_rebases_its_cues_so_a_caption_is_not_drawn_a_frames_early() {
+    // The half of the offset that is pure arithmetic, pinned before any pixel
+    // exists. `frame_origin` is the whole reason this function is here: a preview
+    // of `[60, 84)` is handed a caption at frame 60, and if the document said
+    // `0:00:02.50` the caption would land on the window's *last* frame instead of
+    // its first — the right number of frames with the text in the wrong place.
+    let track = Captions {
+        track_id: "S1".into(),
+        cues: vec![
+            cue(0, 24, "before the window", None),
+            cue(60, 24, "in the window", None),
+            cue(96, 24, "after the window", None),
+            cue(84, 24, "straddles the end", None),
+        ],
+    };
+    let window = window_cues(&[track.clone()], Frame(60)..Frame(96));
+
+    assert_eq!(window.len(), 1, "one track: {window:?}");
+    let texts: Vec<&str> = window[0].cues.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec!["in the window", "straddles the end"],
+        "a cue before the window is not drawn and one after it is not drawn: {texts:?}"
     );
+
+    // Rebased to frame 0, in frames, and the rounding happens once inside
+    // `document` — so the `Dialogue` says `0:00:00.00`, not `0:00:02.50`.
+    assert_eq!(window[0].cues[0].at, Frame(0));
+    assert_eq!(window[0].cues[0].len, Frame(24));
+    let rebased = document(&window, fps24(), 320, 240);
+    let dialogues = dialogue_rows(&rebased);
+    assert_eq!(dialogues[0][1], "0:00:00.00", "{dialogues:?}");
+    assert_eq!(dialogues[0][2], "0:00:01.00", "{dialogues:?}");
+
+    // The cue that straddles the window's end is cut to the window, not dropped
+    // and not allowed to overrun: overlay frame `n` is timeline frame `60 + n`,
+    // so a cue running to 124 would draw overlays for frames nobody composites.
+    assert_eq!(window[0].cues[1].at, Frame(24));
+    assert_eq!(window[0].cues[1].len, Frame(12));
+    let straddle = dialogue_rows(&rebased);
+    assert_eq!(straddle[1][1], "0:00:01.00", "{straddle:?}");
+    assert_eq!(straddle[1][2], "0:00:01.50", "{straddle:?}");
+
+    // A window no cue lands on opens no rasteriser at all, which is what makes a
+    // preview before the film's first caption cost nothing.
+    assert!(
+        window_cues(&[track], Frame(24)..Frame(48)).is_empty(),
+        "the window falls between the first cue and the second"
+    );
+}
+
+#[test]
+fn the_command_line_asks_for_an_overlay_and_not_for_a_picture() {
+    // Two options here are the difference between a caption and an opaque black
+    // rectangle, and FFmpeg defaults *both* of them the wrong way, silently and
+    // with exit code 0:
+    //
+    // * `alpha=1` — the `ass` filter does not process the alpha channel unless
+    //   asked.
+    // * `format=rgba` **on the source** — libass only produces an alpha channel
+    //   if the frames it is handed carry one, and this has to sit in the input
+    //   filtergraph rather than in `-vf`, where the graph's own format
+    //   negotiation drops the alpha again.
+    let args = raster_args(
+        Window {
+            fps: fps24(),
+            width: 320,
+            height: 240,
+            origin: Frame(0),
+            count: Frame(48),
+        },
+        "7-0.ass",
+    );
+    let filter = args
+        .iter()
+        .position(|a| a == "-vf")
+        .map(|i| args[i + 1].as_str())
+        .expect("a filter chain");
+    assert_eq!(filter, "ass=filename=7-0.ass:alpha=1", "{filter}");
+
+    let source = args
+        .iter()
+        .position(|a| a == "-i")
+        .map(|i| args[i + 1].as_str())
+        .expect("a source");
+    assert!(
+        source.ends_with(",format=rgba"),
+        "the source must carry alpha: {source}"
+    );
+    assert!(source.contains("s=320x240"), "{source}");
+    assert!(source.contains("r=24"), "{source}");
+
+    // The window's length, so the subprocess finishes on its own and cannot draw
+    // overlays for frames the compositor never asks for.
+    let frames = args
+        .iter()
+        .position(|a| a == "-frames:v")
+        .map(|i| args[i + 1].as_str());
+    assert_eq!(frames, Some("48"), "{args:?}");
+    assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
+}
+
+#[test]
+fn a_rasteriser_that_cannot_draw_a_frame_is_an_error_rather_than_a_missing_caption() {
+    // The project's rule is that unimplemented means error. A caption that
+    // quietly does not appear is indistinguishable from a caption that was never
+    // in the cut, which is worse than a refused render — and FFmpeg exits 0 on
+    // precisely this case, so nothing downstream would notice a short pipe.
+    let mut raster = Rasteriser::open(
+        Window {
+            fps: fps24(),
+            width: 8,
+            height: 8,
+            origin: Frame(0),
+            count: Frame(2),
+        },
+        &[Captions {
+            track_id: "S1".into(),
+            cues: vec![cue(0, 8, "x", None)],
+        }],
+        Path::new("."),
+    )
+    .expect("ffmpeg carries libass on this machine");
+    let err = expect_error(raster.overlay_at(Frame(7)));
+    let text = err.to_string();
+    assert!(matches!(err, ExecError::CaptionOverlayShort { .. }), "{err:?}");
+    assert!(text.contains("caption rasteriser"), "{text}");
+
+    // And the same rule in the other direction: an empty window is not something
+    // to start a subprocess for.
+    let err = expect_error(Rasteriser::open(
+        Window {
+            fps: fps24(),
+            width: 8,
+            height: 8,
+            origin: Frame(0),
+            count: Frame(0),
+        },
+        &[],
+        Path::new("."),
+    ));
+    assert!(matches!(err, ExecError::CaptionOverlayShort { .. }), "{err:?}");
 }

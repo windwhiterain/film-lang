@@ -798,8 +798,10 @@ impl Plan {
         }
         if !cues.is_empty() {
             notes.push(format!(
-                "{} caption track(s), {} cue(s) total; see the ASS document \
-                 `captions::document` for what will be drawn",
+                "{} caption track(s), {} cue(s) total, drawn by \
+                 `captions::rasteriser` over the whole window; the document that \
+                 becomes pixels is `captions::document`, and is what `--plan-only` \
+                 publishes",
                 cues.len(),
                 cues.iter().map(|c| c.cues.len()).sum::<usize>()
             ));

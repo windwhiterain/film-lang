@@ -52,16 +52,29 @@
 //!
 //! | module | what it decides |
 //! |---|---|
-//! | [`plan`] | IR -> resolved layers, z-order, geometry, source mapping. Pure. |
+//! | [`plan`] | IR -> resolved layers, z-order, geometry, source mapping, joins. Pure. |
 //! | [`ledger`] | exact integer time arithmetic, and `frame_origin` |
 //! | [`schedule`] | frame -> active layer set, by event cursor |
+//! | [`blend`] | compositing modes, opacity, and the weight a transition puts on a layer |
 //! | [`decode`] | ffmpeg as a codec: subprocess, bounded channel, chroma boundary |
 //! | [`encode`] | ffmpeg as a codec: subprocess, bitexact flags |
 //! | [`render`] | the pull loop |
 //!
-//! Geometry, transitions, motion, grading, audio and captions are later phases.
-//! This phase renders static clips with hard cuts, and says so loudly rather than
-//! degrading anything quietly — see [`plan::Plan::notes`] and [`ExecError::Unimplemented`].
+//! Geometry, motion and grading are a later phase; audio and captions later still.
+//! This phase renders static clips with cuts, dissolves and fades, and says so
+//! loudly rather than degrading anything quietly — see [`plan::Plan::notes`] and
+//! [`ExecError::Unimplemented`].
+//!
+//! # A transition costs time (SPEC C8)
+//!
+//! The rule, and the miscount it prevents: a `d`-frame dissolve means the two
+//! clips overlap by **exactly** `d` frames, so two 240-frame clips joined by a
+//! 24-frame dissolve are **456** frames of output and not 480. It is stated once,
+//! in `film_ir` (E025), and [`plan::Plan::compile`] asks the validator for the
+//! answer rather than keeping a second copy of the arithmetic — two copies of an
+//! overlap rule would be free to disagree at exactly the boundary the constraint
+//! is about. The overlap is then stored on both of the join's layers, so a frame's
+//! weight is an O(1) lookup and no seam exists for a split to double-count.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -73,6 +86,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ledger::MAX_CLIP_FRAMES;
 
+pub mod blend;
 pub mod decode;
 pub mod encode;
 pub mod ledger;
@@ -80,6 +94,7 @@ pub mod plan;
 pub mod render;
 pub mod schedule;
 
+pub use blend::{BlendMode, Join, JoinKind, Paint};
 pub use decode::{DecodeConfig, Decoder};
 pub use encode::{EncodeSpec, Encoder};
 pub use ledger::{FrameLedger, LayerTiming, SourceTracker};
@@ -180,6 +195,36 @@ pub enum ExecError {
         what: &'static str,
         phase: &'static str,
         detail: String,
+    },
+
+    /// The film is not internally consistent about how its clips meet, so the
+    /// compositor refuses it.
+    ///
+    /// The reported codes come from `film_ir::validate` and are not restated
+    /// here: the overlap rule behind E025 lives in one place so the validator and
+    /// the render loop cannot drift apart. Their text is passed through verbatim,
+    /// because an operator who is being refused a film should read the same
+    /// sentence whether they asked the validator or the renderer.
+    #[error("the film is not consistent about how its clips meet:\n  {}", .issues.join("\n  "))]
+    InvalidJoin { issues: Vec<String> },
+
+    /// A clip declares a transition that has nothing to transition from.
+    ///
+    /// Either it is the first clip on its track, or the clip before it does not
+    /// end exactly `frames` frames after this one starts. The second case is E025
+    /// and is caught by the validator; this variant is what is left when the film
+    /// is compiled without one, and it refuses rather than dissolving a clip into
+    /// the black behind it.
+    #[error(
+        "clip `{clip}` declares a {frames}-frame {kind} at frame {at}, and no clip on its \
+         track ends there: a transition needs the clip before it to end exactly {frames} \
+         frames after this one starts (E025)"
+    )]
+    JoinWithoutPartner {
+        clip: String,
+        kind: &'static str,
+        at: i64,
+        frames: i64,
     },
 
     #[error("scale must be a positive rational, got {num}/{den}")]

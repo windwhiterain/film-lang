@@ -24,12 +24,13 @@
 
 use std::collections::HashMap;
 
-use film_ir::{Curve, Film, Fps, Frame, MediaKind, TrackKind, Transition};
+use film_ir::{Curve, Film, Fps, Frame, MediaKind, TrackKind};
 use film_render::colour::{ChromaSiting, Range as CodeRange, WorkingSpace, YuvMatrix};
 use film_render::numeric;
 use serde::{Deserialize, Serialize};
 
 use crate::ExecError;
+use crate::blend::{BlendMode, Join, JoinKind};
 use crate::ledger::{LayerTiming, SPEED_DEN};
 
 /// Where a clip's picture lands on the canvas, in canvas pixels.
@@ -295,6 +296,28 @@ pub struct Layer {
     pub speed: SpeedSpec,
     pub colour: SourceColour,
     pub dest: Rect,
+    /// The join this clip *introduces*, resolved at compile time.
+    ///
+    /// Its interval is this clip's first `frames` frames, because a transition
+    /// consumes the overlap and E025 requires the overlap to be exactly the
+    /// transition. `None` is a hard cut, and a cut is the absence of a join rather
+    /// than a join of zero frames — a zero-frame join would be a second spelling
+    /// of the same thing and the two would have to be kept in agreement.
+    pub join_in: Option<Join>,
+    /// The join this clip's *last* `frames` frames are consumed by: the join the
+    /// next clip on this track introduces.
+    ///
+    /// Stored on both sides rather than looked up, so each layer answers "how much
+    /// of me, here" in O(1) and neither side needs the other's index. The two
+    /// copies name the same interval by construction — which is [`Plan::joins`]'s
+    /// check — and the plan refuses rather than rendering if they ever do not.
+    pub join_out: Option<Join>,
+    /// The layer's own opacity, `0..=1`. Multiplied into whatever weight a join
+    /// puts on it, so a clip can be held at partial opacity independently of how
+    /// it joins.
+    pub opacity: f32,
+    /// The layer's own blend mode, used whenever no join is in play.
+    pub blend: BlendMode,
 }
 
 impl Layer {
@@ -361,6 +384,8 @@ impl Plan {
         colour: SourceColour,
         working: Working,
     ) -> Result<Plan, ExecError> {
+        refuse_disagreeing_joins(film)?;
+
         // O(1) asset lookup (SPEC §6). `Film::asset` is a linear scan, and a
         // plan that scanned the asset list once per clip would be O(clips ×
         // assets) — the only quadratic left in the compiler.
@@ -371,6 +396,9 @@ impl Plan {
         let mut layers: Vec<Layer> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
         let mut total = Frame(0);
+        // `(layer slot, kind, frames)` for every join a clip declares, wired to
+        // both of its sides once the layer order is final.
+        let mut declared: Vec<(usize, JoinKind, Frame)> = Vec::new();
 
         for (track_index, track) in film.tracks.iter().enumerate() {
             if track.muted {
@@ -403,7 +431,17 @@ impl Plan {
                 }
             }
 
-            for clip in &track.clips {
+            // Placement order, not document order. Within a track the later clip
+            // paints over the earlier one, and the schedule's live set is ordered
+            // by `(z, layer)`, so a layer list built in document order would put a
+            // track whose clips are not written in order backwards. This is the
+            // same order the validator pairs clips in (`sort_by_key(at)`), so the
+            // two agree about which clip joins which without either of them
+            // restating the other's rule.
+            let mut ordered: Vec<&film_ir::Clip> = track.clips.iter().collect();
+            ordered.sort_by_key(|c| c.at.0);
+
+            for clip in ordered {
                 if clip.is_caption() {
                     return Err(ExecError::Unimplemented {
                         what: "a caption body on a video track",
@@ -411,19 +449,15 @@ impl Plan {
                         detail: format!("clip `{}`", clip.id),
                     });
                 }
-                if let Some(t) = &clip.transition_in {
-                    if *t != Transition::Cut {
-                        return Err(ExecError::Unimplemented {
-                            what: "a non-cut transition",
-                            phase: "transitions are Phase 3",
-                            detail: format!(
-                                "clip `{}` joins with {:?}; this phase renders hard cuts and \
-                                 will not quietly degrade a dissolve to one",
-                                clip.id, t
-                            ),
-                        });
-                    }
-                }
+                // A transition the compositor does not implement is an error here
+                // as well as at the validator (E019): the plan is a value that
+                // round-trips through JSON, so a plan that could *hold* a wipe
+                // would be a second way in for the one thing SPEC C8's silent-
+                // failure class is about. `wipe` and `dip_to_color` stay refused.
+                let join_kind = match &clip.transition_in {
+                    None => None,
+                    Some(t) => JoinKind::resolve(t)?,
+                };
                 if let Some(filter) = clip.filters.first() {
                     return Err(ExecError::Unimplemented {
                         what: "a clip filter",
@@ -503,7 +537,20 @@ impl Plan {
                         w: canvas.0,
                         h: canvas.1,
                     },
+                    join_in: None,
+                    join_out: None,
+                    opacity: 1.0,
+                    blend: BlendMode::Normal,
                 });
+                if let Some(kind) = join_kind {
+                    // A zero-frame join is a cut, and E020 refuses one declared as
+                    // anything else; storing it as a join would divide by
+                    // `frames - 1` for a frame that does not exist.
+                    let frames = clip.transition_in.as_ref().map(|t| t.frames()).unwrap_or_default();
+                    if frames.0 > 0 {
+                        declared.push((layers.len() - 1, kind, frames));
+                    }
+                }
             }
         }
 
@@ -512,11 +559,16 @@ impl Plan {
             layer.index = i;
         }
 
-        notes.push(
-            "composited in linear light: no clip blends, dissolves or fades in this phase, so \
-             every active layer paints opaquely in z-order"
-                .to_string(),
-        );
+        for (incoming_index, kind, frames) in declared {
+            wire_join(&mut layers, incoming_index, kind, frames)?;
+        }
+
+        notes.push(format!(
+            "composited in {}: {} join(s), each of which consumes its declared overlap once \
+             and is never stacked",
+            working.name(),
+            layers.iter().filter(|l| l.join_in.is_some()).count()
+        ));
 
         Ok(Plan {
             name: film.meta.name.clone(),
@@ -543,4 +595,105 @@ impl Plan {
     pub fn layer(&self, clip_id: &str) -> Option<&Layer> {
         self.layers.iter().find(|l| l.clip_id == clip_id)
     }
+
+    /// Every join in the film, in timeline order.
+    ///
+    /// The same [`Join`] twice, from both of its sides, deduplicated: a join is
+    /// one interval of the output and it has to be readable as one thing. A report
+    /// that listed the two copies separately would invite the reader to add them.
+    pub fn joins(&self) -> Vec<Join> {
+        let mut joins: Vec<Join> = Vec::new();
+        for layer in &self.layers {
+            for join in [layer.join_in, layer.join_out].into_iter().flatten() {
+                if !joins.contains(&join) {
+                    joins.push(join);
+                }
+            }
+        }
+        joins.sort_by_key(|j| (j.at, j.frames));
+        joins
+    }
+
+    /// The frames a transition removed from the timeline: the overlap, counted
+    /// once per join.
+    ///
+    /// **SPEC C8.** `sum(clip lengths) - total == consumed`, and it is the
+    /// statement that a transition costs time rather than stacking. A plan whose
+    /// sum of lengths equalled its total would be a plan where dissolves occupy no
+    /// time at all, which is the miscount the whole module exists to make
+    /// impossible.
+    pub fn consumed_by_joins(&self) -> Frame {
+        let sum: i64 = self.layers.iter().map(|l| l.len.0).sum();
+        Frame((sum - self.total.0).max(0))
+    }
+}
+
+/// The validator's codes about how two clips meet.
+///
+/// SPEC C8's rule — a `d`-frame transition means the clips overlap by exactly `d`
+/// frames — is stated once, in `film_ir`, and this crate asks for the answer
+/// instead of restating the rule. A second copy of `overlap == frames` inside
+/// film-exec would be a second opinion about the same number, free to disagree at
+/// exactly the boundary the constraint is about.
+///
+/// The filter is narrow on purpose: the compositor is not the validator, and it
+/// does not start refusing films for reasons that have nothing to do with how they
+/// meet. A film with, say, a missing rights note is still renderable, and the
+/// codes above are the ones where rendering would mean rendering a different film
+/// than the one that was written.
+const JOIN_CODES: [&str; 5] = ["E019", "E020", "E021", "E023", "E025"];
+
+fn refuse_disagreeing_joins(film: &Film) -> Result<(), ExecError> {
+    let report = film_ir::validate(film);
+    let issues: Vec<String> = report
+        .errors()
+        .filter(|i| JOIN_CODES.contains(&i.code.as_str()))
+        .map(|i| format!("{}: {}", i.code, i.message))
+        .collect();
+    if issues.is_empty() {
+        return Ok(());
+    }
+    Err(ExecError::InvalidJoin { issues })
+}
+
+/// Point a declared join at both of its sides.
+///
+/// The incoming side is known — it is the clip that declared it. The outgoing side
+/// is found *geometrically*: the layer on the same track that ends exactly where
+/// the join ends. That is not a second statement of the overlap rule, it is the
+/// consequence of it, and finding the partner by shape rather than by position
+/// means the two sides cannot be paired wrongly and then rendered. A join with no
+/// partner is a film whose transition has nothing to transition from, and the
+/// compositor refuses it rather than dissolving one clip into the black behind it.
+fn wire_join(
+    layers: &mut [Layer],
+    incoming_index: usize,
+    kind: JoinKind,
+    frames: Frame,
+) -> Result<(), ExecError> {
+    let join = Join::new(kind, layers[incoming_index].at, frames);
+    let end = join.end().ok_or_else(|| ExecError::ArithmeticOverflow {
+        what: "join end",
+        layer_local: join.at.0,
+    })?;
+    let track = layers[incoming_index].track_id.clone();
+    let partner = layers
+        .iter()
+        .enumerate()
+        .filter(|(i, l)| *i != incoming_index && l.track_id == track && l.at <= join.at)
+        .filter(|(_, l)| l.end() == end)
+        .max_by_key(|(_, l)| l.at)
+        .map(|(i, _)| i);
+
+    let Some(outgoing_index) = partner else {
+        return Err(ExecError::JoinWithoutPartner {
+            clip: layers[incoming_index].clip_id.clone(),
+            kind: kind.name(),
+            at: join.at.0,
+            frames: frames.0,
+        });
+    };
+    layers[incoming_index].join_in = Some(join);
+    layers[outgoing_index].join_out = Some(join);
+    Ok(())
 }

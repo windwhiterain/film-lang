@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 
 use film_ir::Frame;
 
+use crate::blend;
 use crate::decode::{DecodeConfig, Decoder};
 use crate::encode::{EncodeSpec, Encoder};
 use crate::ledger::{FrameLedger, SourceTracker};
@@ -199,6 +200,18 @@ impl Frames<'_> {
             let source = tracker.advance(timing, local)?;
 
             let layer = &self.renderer.plan.layers[layer_index];
+            // How much of this layer, here. Outside a join it is the layer's own
+            // opacity, which is the hard cut; inside one it is the join's decision,
+            // taken from the join stored on the layer, so the two sides of a
+            // transition cannot be read as two different opinions about it.
+            let paint = blend::paint_at(layer, timeline);
+            if paint.is_nothing() {
+                // A side of a fade that is not shown. Decoding it would cost a
+                // subprocess's worth of work for a picture no frame can see, and
+                // the source tracker has already advanced past it, which is the
+                // only state that had to survive.
+                continue;
+            }
             let decoder = match self.decoders.entry(layer_index) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
@@ -220,7 +233,7 @@ impl Frames<'_> {
             self.scratch.clear();
             self.scratch.resize(canvas.pixels() * 3, 0.0);
             crate::decode::to_working(frame, layer.colour, working, &mut self.scratch);
-            crate::decode::paint(&mut canvas, &self.scratch);
+            blend::paint_into(&mut canvas.rgb, &self.scratch, working, paint);
         }
         Ok(canvas)
     }

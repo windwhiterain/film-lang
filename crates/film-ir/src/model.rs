@@ -202,6 +202,26 @@ pub enum Transition {
 }
 
 impl Transition {
+    /// One instance of every variant.
+    ///
+    /// Exhaustive on purpose: a list a caller has to maintain by hand is a list
+    /// that stops being true, and this one feeds the schema's statement of which
+    /// transitions the renderer implements. `DipToColor`'s colour is empty
+    /// because only the *variant* is ever read — nothing here is rendered.
+    pub fn all() -> Vec<Transition> {
+        vec![
+            Self::Cut,
+            Self::Dissolve { frames: Frame(0) },
+            Self::FadeToBlack { frames: Frame(0) },
+            Self::FadeFromBlack { frames: Frame(0) },
+            Self::Wipe { frames: Frame(0) },
+            Self::DipToColor {
+                frames: Frame(0),
+                color: String::new(),
+            },
+        ]
+    }
+
     pub fn frames(&self) -> Frame {
         match self {
             Self::Cut => Frame(0),
@@ -283,6 +303,41 @@ pub enum Filter {
     /// property left as `None` holds the corresponding static filter's value,
     /// or zero when no static filter set one.
     Motion(Motion),
+}
+
+impl Filter {
+    /// One instance of every op, for the places that have to talk about the
+    /// vocabulary rather than a particular filter — today, the schema's
+    /// statement that the effect set is closed.
+    ///
+    /// Exhaustive on purpose: an op added without appearing here is a build
+    /// error, so the "these are all the ops" claim cannot quietly go stale the
+    /// way a hand-written list does. Every field is at its neutral value,
+    /// because only the variant is ever read — nothing here is rendered.
+    pub fn all() -> Vec<Filter> {
+        vec![
+            Self::ColorAdjust {
+                brightness: None,
+                contrast: None,
+                saturation: None,
+                gamma: None,
+            },
+            Self::Volume { gain_db: 0.0 },
+            Self::AudioFade {
+                in_secs: None,
+                out_secs: None,
+            },
+            Self::Crop {
+                w: 0,
+                h: 0,
+                x: 0,
+                y: 0,
+            },
+            Self::Scale { w: 0, h: 0 },
+            Self::Rotate { degrees: 0.0 },
+            Self::Motion(Motion::default()),
+        ]
+    }
 }
 
 /// Animated transform properties for one clip.

@@ -53,6 +53,13 @@ impl Timebase {
             Timebase::SourceFrame => "source_frame",
         }
     }
+
+    /// Every timebase, in the order the schema lists them.
+    ///
+    /// Exhaustive on purpose: adding a [`Timebase`] is a build error here until
+    /// this list says where it goes, which is the only way an "every mode" list
+    /// can be trusted to still be every mode.
+    pub const ALL: [Timebase; 2] = [Timebase::Timeline, Timebase::SourceFrame];
 }
 
 /// How a curve derives the value between two keys.
@@ -85,6 +92,13 @@ impl Interp {
             Interp::Discrete => "discrete",
         }
     }
+
+    /// Every interpolation mode, in the order the schema lists them.
+    ///
+    /// Exhaustive on purpose — see [`Timebase::ALL`]. The schema derives its
+    /// list of modes from this, so a mode added without a note fails the build
+    /// here rather than shipping undocumented.
+    pub const ALL: [Interp; 3] = [Interp::Linear, Interp::BSpline, Interp::Discrete];
 }
 
 /// One key of an animated property.

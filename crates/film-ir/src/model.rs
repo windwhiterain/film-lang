@@ -9,7 +9,7 @@ use super::time::{Fps, Frame};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: &str = "film-lang/1";
+pub const SCHEMA_VERSION: &str = "film-lang/3";
 
 // ---------------------------------------------------------------- meta
 
@@ -27,6 +27,12 @@ pub struct Meta {
 
 // ---------------------------------------------------------------- assets
 
+/// The kind of media an asset holds, as the wire spells it.
+///
+/// `Video` is the default and is written out by hand rather than derived,
+/// because this is a *wire* enum: its default is part of the contract with every
+/// document that omits `kind`, and `#[derive(Default)]` would leave that reading
+/// to whoever reads the attribute list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKind {
@@ -41,6 +47,7 @@ pub enum MediaKind {
     FrameSequence,
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for MediaKind {
     fn default() -> Self {
         Self::Video
@@ -157,6 +164,24 @@ impl TrackKind {
 pub struct Track {
     pub id: String,
     pub kind: TrackKind,
+    /// Compositing order, ascending: the lowest `order` is painted first and
+    /// every later track paints over it. SPEC §4 — "z序由它决定,不再是'选第一个
+    /// 视频轨'".
+    ///
+    /// **Authoritative, and the only thing that decides z.** It is a sort key, not
+    /// an index into anything, and it is not derived from where the track sits in
+    /// the file: an agent that writes its tracks in whatever order reads best, and
+    /// says so here.
+    ///
+    /// Defaults to `0`, so a document that names nothing is unchanged from before
+    /// this field existed. Two **video** tracks sharing an `order` is E034, because
+    /// a z-order that two tracks both claim is a document that does not say what it
+    /// means — and SPEC C2 makes the document the contract, so the honest answer is
+    /// to refuse rather than to break the tie by file position. On an `audio` or
+    /// `caption` track the field is carried and ignored: beds are summed, so their
+    /// order means nothing, and cues are drawn in track order.
+    #[serde(default)]
+    pub order: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
     /// Sorted by `at` after every mutation. Order in the file is not load-bearing.
@@ -167,6 +192,276 @@ pub struct Track {
 impl Track {
     pub fn kind_name(&self) -> &'static str {
         self.kind.name()
+    }
+}
+
+// ---------------------------------------------------------------- compositing
+
+/// A separable blend mode: per-channel, backdrop and source.
+///
+/// **The vocabulary lives here and the arithmetic does not.** A blend mode is a
+/// word an agent types into a document, so it belongs with the rest of the wire
+/// vocabulary and in the crate that owns the wire — otherwise `Clip.blend` would
+/// have to be a `String`, which is SPEC C2's forbidden escape hatch. The fifteen
+/// published formulas are execution, and they stay in `film_exec::blend`, which
+/// implements its `Separable` trait for this type. That split is the only
+/// arrangement the dependency direction allows: `film-exec` depends on `film-ir`,
+/// so the enum can be named by a document the kernel reads and the maths cannot
+/// be reached from the crate that declares the enum.
+///
+/// **Separable** is the whole of the contract, and it is why `darker_color` and
+/// `lighter_color` are not here: those compare whole colours, so they have no
+/// per-channel function. A mode that needs one must be marked as non-separable
+/// rather than approximated by a channel that happens to look close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendMode {
+    /// `B(cb, cs) = cs`. Also what a dissolve is: a layer arriving at weight `w`.
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    /// Linear dodge, saturating at one.
+    Add,
+    /// Linear burn, saturating at zero.
+    Subtract,
+    Divide,
+}
+
+impl BlendMode {
+    /// Every mode, in the order the schema lists them.
+    ///
+    /// Exhaustive on purpose — see [`Timebase::ALL`]. The schema's statement that
+    /// the effect set is closed derives its list from this, so a sixteenth mode
+    /// is a build error here until [`BlendMode::name`] says what it is called.
+    pub const ALL: [BlendMode; 15] = [
+        BlendMode::Normal,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Overlay,
+        BlendMode::Darken,
+        BlendMode::Lighten,
+        BlendMode::ColorDodge,
+        BlendMode::ColorBurn,
+        BlendMode::HardLight,
+        BlendMode::SoftLight,
+        BlendMode::Difference,
+        BlendMode::Exclusion,
+        BlendMode::Add,
+        BlendMode::Subtract,
+        BlendMode::Divide,
+    ];
+
+    /// The mode's name **as it appears on the wire**.
+    pub fn name(self) -> &'static str {
+        match self {
+            BlendMode::Normal => "normal",
+            BlendMode::Multiply => "multiply",
+            BlendMode::Screen => "screen",
+            BlendMode::Overlay => "overlay",
+            BlendMode::Darken => "darken",
+            BlendMode::Lighten => "lighten",
+            BlendMode::ColorDodge => "color_dodge",
+            BlendMode::ColorBurn => "color_burn",
+            BlendMode::HardLight => "hard_light",
+            BlendMode::SoftLight => "soft_light",
+            BlendMode::Difference => "difference",
+            BlendMode::Exclusion => "exclusion",
+            BlendMode::Add => "add",
+            BlendMode::Subtract => "subtract",
+            BlendMode::Divide => "divide",
+        }
+    }
+
+    /// Is this the mode a layer gets for naming nothing?
+    ///
+    /// Used to keep `normal` out of a serialised document, the same way
+    /// `Clip.speed` keeps `1.0` out: a field whose default is written on every
+    /// clip is noise an agent has to read past to find the clip that is different.
+    ///
+    /// A reference, because `serde` hands a `skip_serializing_if` predicate the
+    /// field's address — the same reason `is_one` below takes `&f64`.
+    pub fn is_normal(mode: &BlendMode) -> bool {
+        *mode == BlendMode::Normal
+    }
+}
+
+/// The centre a scale and a rotation happen about, as a fraction of the clip's
+/// window.
+///
+/// **Normalised, not pixels, and the difference is the point.** A pan and a crop
+/// are named in output pixels, because they are distances on the delivered frame.
+/// A pivot is not a distance: it is *which part of the picture the move is about*,
+/// and that has to survive a quarter-size contact sheet as the same choice
+/// (SPEC C13 — the preview is the same film frame at another size). A pivot in
+/// pixels would be a quarter of itself in a contact sheet, so the same document
+/// would mean two different pictures.
+///
+/// The unit is the **window**, so `(0.5, 0.5)` is exactly the centre of whatever
+/// part of the source is visible, and that is also the value the renderer uses
+/// when a clip names no pivot. A clip that names `pivot: {x: 0.5, y: 0.5}`
+/// therefore produces the same bytes as one that names nothing at all — the same
+/// property `Clip.speed` has, and the reason the two spellings cannot drift.
+///
+/// Values outside `0..=1` are legal and mean what they say: a centre of interest
+/// off the edge of the frame is a real compositional choice, not a mistake. What
+/// is refused is a pivot with nothing to be the centre of — E039.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Pivot {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Pivot {
+    /// The centre of any window: the value that means "no pivot named".
+    pub const CENTRE: Pivot = Pivot { x: 0.5, y: 0.5 };
+
+    pub fn is_centre(self) -> bool {
+        self == Pivot::CENTRE
+    }
+}
+
+/// One colour-grading parameter: a constant, or a curve, never both.
+///
+/// The same shape as [`Clip::speed`] — a scalar and an optional curve, refused
+/// when both are set — and for the same reason. `Clip.speed` exists because a
+/// constant rate is the common case and spelling it as a one-key curve would make
+/// every clip in a document four times longer to read; the animated form is then a
+/// strict superset, so there is one code path and no "was it animated?" branch
+/// downstream. The two are mutually exclusive because **there is no correct way to
+/// combine a scalar with a curve** — multiply them, add them, prefer one? Each is
+/// a decision the document would have to make, and guessing it is the silent
+/// failure SPEC C2 exists to prevent. So E036 refuses both, and the renderer
+/// refuses it too.
+///
+/// The alternative this rejects is an untagged `f64 | Curve` enum, which would
+/// make "both at once" unspellable rather than diagnosed. Unspellable is not
+/// better: an agent gets serde's "data did not match any variant" with no code,
+/// no `field` and no suggestion, where E036 names the field, the value and the
+/// way out. A rule with no code and no fix is a rule an agent cannot act on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Knob {
+    /// A constant value, held for the whole clip. Its neutral value is listed on
+    /// [`Grade`]; leaving the whole `grade` block out is the same as writing every
+    /// knob's neutral value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    /// The same parameter varying over the clip, on the clip-local clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve: Option<Curve>,
+}
+
+impl Knob {
+    /// Does this knob say anything at all?
+    pub fn is_empty(&self) -> bool {
+        self.value.is_none() && self.curve.is_none()
+    }
+
+    /// The constant, if one is set. `None` for a curve, and for a knob that says
+    /// nothing — which is why a caller has to ask the neutral value rather than
+    /// assume it.
+    pub fn constant(&self) -> Option<f64> {
+        self.value
+    }
+}
+
+/// The colour temperature whose gains are the identity.
+///
+/// D65, the white of BT.709 — the primaries SPEC §3 declares — so an unset
+/// temperature means "no white balance", not "a slight one". It is the neutral
+/// value of [`Grade::temperature`].
+///
+/// **`f32`, and in this crate, deliberately.** It is a photometric constant the
+/// grading maths is written in `f32`, and a second copy of it in `f64` here would
+/// be a second answer to "what is neutral" that could drift by one unit in the
+/// last place — which is the difference between a white balance that is *exactly*
+/// nothing and one that is within a millionth of nothing. `film_exec::grade`
+/// re-exports these three rather than defining its own, so there is one number.
+pub const REFERENCE_KELVIN: f32 = 6500.0;
+
+/// The lowest temperature the CIE daylight locus is defined for.
+pub const KELVIN_MIN: f32 = 4000.0;
+
+/// The highest temperature the CIE daylight locus is defined for.
+pub const KELVIN_MAX: f32 = 7000.0;
+
+/// Every graded parameter of one clip.
+///
+/// The six are the six `film_exec::grade::Grade` already carries, and each is a
+/// [`Knob`] so that a constant and an animation are one field rather than two
+/// code paths. **The neutral values below are load-bearing**: a clip with no
+/// `grade` block and a clip whose every knob holds its neutral value produce the
+/// same bytes, which is what makes "animated" a strict superset of "constant" and
+/// not a second thing to keep correct.
+///
+/// | knob | neutral | meaning |
+/// |---|---|---|
+/// | `brightness` | `0.0` | added to every channel |
+/// | `contrast` | `1.0` | a slope about mid-grey |
+/// | `saturation` | `1.0` | a slope about luma |
+/// | `gamma` | `1.0` | a power on the value |
+/// | `exposure` | `0.0` | stops; a factor of `2^stops` |
+/// | `temperature` | `6500.0` | kelvin on the CIE daylight locus |
+///
+/// The order they are applied in is the kernel's, not the document's: exposure and
+/// temperature first because they are scene-referred, gamma last because it is the
+/// only one that changes the transfer rather than a value. `film_exec::grade` is
+/// where that order is stated and why.
+///
+/// Four of the six — brightness, contrast, saturation, gamma — are also reachable
+/// through `Filter::ColorAdjust`, which is where they were before this block
+/// existed. Naming one in both places is E037: two answers to one question, with
+/// no correct way to choose between them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Grade {
+    #[serde(default, skip_serializing_if = "Knob::is_empty")]
+    pub brightness: Knob,
+    #[serde(default, skip_serializing_if = "Knob::is_empty")]
+    pub contrast: Knob,
+    #[serde(default, skip_serializing_if = "Knob::is_empty")]
+    pub saturation: Knob,
+    #[serde(default, skip_serializing_if = "Knob::is_empty")]
+    pub gamma: Knob,
+    #[serde(default, skip_serializing_if = "Knob::is_empty")]
+    pub exposure: Knob,
+    #[serde(default, skip_serializing_if = "Knob::is_empty")]
+    pub temperature: Knob,
+}
+
+impl Grade {
+    /// Every knob, paired with the name it is written under.
+    ///
+    /// The validator walks this so a rule about knobs is written once instead of
+    /// six times, and so a knob added later cannot escape validation silently.
+    /// A list this cannot be wrong about is the point: `tests/` proves it against
+    /// the generated schema, which is built from the type rather than from this
+    /// function, so a seventh knob that this list forgets is a failing test rather
+    /// than a knob no issue can name.
+    pub fn knobs(&self) -> [(&'static str, &Knob); 6] {
+        [
+            ("brightness", &self.brightness),
+            ("contrast", &self.contrast),
+            ("saturation", &self.saturation),
+            ("gamma", &self.gamma),
+            ("exposure", &self.exposure),
+            ("temperature", &self.temperature),
+        ]
+    }
+
+    /// Does this grade say anything? A block that names no knob is the same as no
+    /// block, and keeping it out of the serialised document is the same reason
+    /// `Clip.speed` keeps `1.0` out.
+    pub fn is_empty(&self) -> bool {
+        self.knobs().iter().all(|(_, k)| k.is_empty())
     }
 }
 
@@ -470,6 +765,11 @@ impl Speed {
 
 // ---------------------------------------------------------------- captions
 
+/// Where a caption sits, as the wire spells it.
+///
+/// `Bottom` is the default, written out by hand for the same reason as
+/// [`MediaKind::default`]: it is part of the contract with every document that
+/// omits it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptionPosition {
@@ -478,6 +778,7 @@ pub enum CaptionPosition {
     Bottom,
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for CaptionPosition {
     fn default() -> Self {
         Self::Bottom
@@ -542,6 +843,31 @@ pub struct Clip {
     /// the validator rejects a clip that sets both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_curve: Option<Speed>,
+    /// How much of this clip to keep, `0..=1`.
+    ///
+    /// **Not the same knob as a transition's weight.** A join multiplies its own
+    /// weight into this, so `opacity` decides how much of the clip survives a
+    /// dissolve and the join decides how much of the *dissolve* survives — two
+    /// independent multipliers, and a clip can be held at half opacity through a
+    /// dissolve that is simultaneously at half weight. Out of range is E035,
+    /// because an alpha outside `0..=1` is not "mostly opaque", it is a document
+    /// that has not said what it means.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub opacity: f64,
+    /// How this clip composites onto what is below it, whenever no transition is
+    /// in play. Inside a transition the join's own mode is used instead, because a
+    /// dissolve is by definition a cross-fade and not a mode the clip chose.
+    #[serde(default, skip_serializing_if = "BlendMode::is_normal")]
+    pub blend: BlendMode,
+    /// Colour grading: six parameters, each a constant or a curve. Absent means
+    /// every parameter at its neutral value, which is the identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<Grade>,
+    /// The centre this clip's scale and rotation happen about. Absent means the
+    /// centre of the clip's window. Only a scale or a rotation reads it, so a
+    /// pivot with neither is E039 rather than a no-op.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot: Option<Pivot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_in: Option<Transition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -825,6 +1151,7 @@ mod tests {
         f.tracks.push(Track {
             id: "V1".into(),
             kind: TrackKind::Video,
+            order: 0,
             muted: false,
             clips: vec![
                 Clip {
@@ -835,6 +1162,10 @@ mod tests {
                     at: Frame(0),
                     speed: 1.0,
                     speed_curve: None,
+                    opacity: 1.0,
+                    blend: BlendMode::Normal,
+                    grade: None,
+                    pivot: None,
                     transition_in: None,
                     filters: vec![],
                     caption: None,
@@ -849,6 +1180,10 @@ mod tests {
                     at: Frame(240),
                     speed: 1.0,
                     speed_curve: None,
+                    opacity: 1.0,
+                    blend: BlendMode::Normal,
+                    grade: None,
+                    pivot: None,
                     transition_in: None,
                     filters: vec![],
                     caption: None,
@@ -943,6 +1278,10 @@ mod tests {
             at: Frame(0),
             speed: 1.0,
             speed_curve: None,
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            grade: None,
+            pivot: None,
             transition_in: None,
             filters: vec![],
             caption: Some(CaptionBody {

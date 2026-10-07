@@ -7,11 +7,25 @@
 //! SPEC C4 in the IR half: problems are numbers and locations, not vibes.
 //! Every issue carries a code, a place, and a `fix` that says what to do.
 
-use crate::model::{Clip, Film, TrackKind};
+use crate::model::{Clip, Film, KELVIN_MAX, KELVIN_MIN, TrackKind};
 use crate::time::Frame;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Can this clip's pivot reach anything?
+///
+/// The two transform operations that happen *about* a centre, as opposed to the
+/// two that do not: a pan is applied after the rotation and a crop decides which
+/// pixels exist before either. Written once so the rule and the implementation of
+/// "what a pivot is for" cannot be two different lists.
+fn has_scale_or_rotation(clip: &Clip) -> bool {
+    clip.filters.iter().any(|f| match f {
+        crate::model::Filter::Scale { .. } | crate::model::Filter::Rotate { .. } => true,
+        crate::model::Filter::Motion(m) => m.scale.is_some() || m.rotate.is_some(),
+        _ => false,
+    })
+}
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
@@ -348,6 +362,46 @@ pub fn validate(film: &Film) -> Report {
         }
     }
 
+    // ---- track order (SPEC §4: z comes from `order`, not from file position)
+    //
+    // Video tracks only. A bed is summed and a cue list is drawn in track order,
+    // so neither has a z-order to be ambiguous about, and refusing an audio track
+    // for sharing a number with a video track would be refusing a document that
+    // does mean something.
+    let mut order_seen: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, track) in film.tracks.iter().enumerate() {
+        if track.kind == TrackKind::Video {
+            order_seen.entry(track.order).or_default().push(i);
+        }
+    }
+    for (order, holders) in &order_seen {
+        if holders.len() < 2 {
+            continue;
+        }
+        let named: Vec<&str> = holders
+            .iter()
+            .map(|i| film.tracks[*i].id.as_str())
+            .collect();
+        for i in holders {
+            issues.push(
+                Issue::error(
+                    "E034",
+                    format!("track {}", film.tracks[*i].id),
+                    format!(
+                        "tracks {} all declare `order: {order}`, so none of them is \
+                         unambiguously in front",
+                        named.join(", ")
+                    ),
+                    "Give every video track its own `order`. `order` decides which track \
+                     paints over which, and two tracks claiming the same one is a \
+                     document that does not say what it means — it is not tie-broken by \
+                     the order they appear in the file.",
+                )
+                .at_field(format!("tracks[{i}].order")),
+            );
+        }
+    }
+
     // ---- per track
     for (track_index, track) in film.tracks.iter().enumerate() {
         if track.id.trim().is_empty() {
@@ -619,12 +673,169 @@ pub fn validate(film: &Film) -> Report {
                 );
             }
 
+            // -- layer opacity
+            if !clip.opacity.is_finite() || !(0.0..=1.0).contains(&clip.opacity) {
+                issues.push(
+                    Issue::error(
+                        "E035",
+                        &loc,
+                        format!("opacity is {}, which is not a fraction", clip.opacity),
+                        "Opacity runs from 0.0 (invisible) to 1.0 (fully there). It is \
+                         multiplied into whatever weight a transition gives this clip, so \
+                         it is a separate knob from the transition's own ramp.",
+                    )
+                    .at_field(format!("{field_base}.opacity"))
+                    .suggest(
+                        if clip.opacity.is_finite() && clip.opacity > 1.0 {
+                            "1.0".to_string()
+                        } else {
+                            "0.0".to_string()
+                        },
+                    ),
+                );
+            }
+
+            // -- grade
+            //
+            // One walk over the knobs, so the rules are written once and a knob
+            // added later cannot escape them by being added to the wrong place.
+            if let Some(grade) = &clip.grade {
+                // The four knobs `Filter::ColorAdjust` also carries, as scalars.
+                // Naming one in both places is two answers to one question.
+                let color_adjust: Vec<&str> = clip
+                    .filters
+                    .iter()
+                    .filter_map(|f| match f {
+                        crate::model::Filter::ColorAdjust {
+                            brightness: Some(_),
+                            ..
+                        } => Some("brightness"),
+                        crate::model::Filter::ColorAdjust {
+                            contrast: Some(_), ..
+                        } => Some("contrast"),
+                        crate::model::Filter::ColorAdjust {
+                            saturation: Some(_),
+                            ..
+                        } => Some("saturation"),
+                        crate::model::Filter::ColorAdjust { gamma: Some(_), .. } => Some("gamma"),
+                        _ => None,
+                    })
+                    .collect();
+                for (knob_name, knob) in grade.knobs() {
+                    let knob_base = format!("{field_base}.grade.{knob_name}");
+                    // -- a scalar and a curve are not combinable
+                    if knob.value.is_some() && knob.curve.is_some() {
+                        issues.push(
+                            Issue::error(
+                                "E036",
+                                &loc,
+                                format!(
+                                    "`grade.{knob_name}` sets both a value ({}) and a curve, \
+                                     which contradict each other",
+                                    knob.value.unwrap_or_default()
+                                ),
+                                "Keep one. An animated parameter replaces the constant one \
+                                 entirely; there is no defined way to hold a curve at a \
+                                 value the curve also passes through.",
+                            )
+                            .at_field(format!("{knob_base}.value")),
+                        );
+                    }
+                    if let Some(curve) = &knob.curve {
+                        check_curve(
+                            &mut issues,
+                            &loc,
+                            &format!("{knob_base}.curve"),
+                            curve,
+                            &["at", "value"],
+                        );
+                    }
+                    if knob.value.is_some() && color_adjust.contains(&knob_name) {
+                        issues.push(
+                            Issue::error(
+                                "E037",
+                                &loc,
+                                format!(
+                                    "`grade.{knob_name}` and the clip's `color_adjust` filter \
+                                     both set {knob_name}"
+                                ),
+                                "Name it once. `grade` is the superset — it can hold an \
+                                 animation as well as a value — so move the number or the \
+                                 curve there and drop it from the filter.",
+                            )
+                            .at_field(format!("{knob_base}.value")),
+                        );
+                    }
+                    // -- a white balance outside the locus it is defined on
+                    //
+                    // The kernel *clamps* a temperature outside the daylight locus rather
+                    // than refusing it, because a curve is allowed to leave the locus
+                    // between its keys and a held value is the only honest answer there.
+                    // A single number is different: `550` where `5500` was meant clamps
+                    // to 4000 K and grades the picture a colour nobody chose, with exit
+                    // code 0. So the constant is refused and the curve is not, and the
+                    // asymmetry is the whole reason this rule exists.
+                    if knob_name == "temperature"
+                        && let Some(value) = knob.value
+                        && !(KELVIN_MIN as f64..=KELVIN_MAX as f64).contains(&value)
+                    {
+                        issues.push(
+                            Issue::error(
+                                "E038",
+                                &loc,
+                                format!(
+                                    "temperature is {value} K, outside the {}..={} K the CIE \
+                                     daylight locus is defined for",
+                                    KELVIN_MIN, KELVIN_MAX
+                                ),
+                                "Kelvin, on the daylight locus. Outside it the value is a \
+                                 colour nobody chose, so it is refused rather than clamped.",
+                            )
+                            .at_field(format!("{knob_base}.value"))
+                            .suggest(format!(
+                                "{}",
+                                if value < KELVIN_MIN as f64 {
+                                    KELVIN_MIN
+                                } else {
+                                    KELVIN_MAX
+                                }
+                            )),
+                        );
+                    }
+                }
+            }
+
+            // -- transform pivot
+            //
+            // A pivot is the centre a *scale* and a *rotation* happen about. A pan
+            // is an offset applied afterwards and a crop is a choice about which
+            // pixels are visible, so neither reads the pivot at all: a clip carrying
+            // only those and a pivot has a field that does nothing. The kernel would
+            // render exactly the same picture, which is SPEC's silent-no-op class —
+            // `Motion.x` connected to nothing is in that list — so it is an error
+            // rather than a no-op nobody is told about.
+            if clip.pivot.is_some() && !has_scale_or_rotation(clip) {
+                issues.push(
+                    Issue::error(
+                        "E039",
+                        &loc,
+                        "this clip names a `pivot`, and has no scale and no rotation for \
+                         it to be the centre of"
+                            .to_string(),
+                        "A pivot is read by `scale` and `rotate` only. Add one — a \
+                         `rotate` filter, a `scale` filter, or `motion.scale` / \
+                         `motion.rotate` — or drop the pivot.",
+                    )
+                    .at_field(format!("{field_base}.pivot")),
+                );
+            }
+
             // -- animated transform
-            let motion = clip.filters.iter().find_map(|f| match f {
-                crate::model::Filter::Motion(m) => Some(m),
+            let motion = clip.filters.iter().enumerate().find_map(|(i, f)| match f {
+                crate::model::Filter::Motion(m) => Some((i, m)),
                 _ => None,
             });
-            if let Some(m) = motion {
+            if let Some((motion_index, m)) = motion {
                 if m.is_empty() {
                     issues.push(
                         Issue::error(
@@ -635,14 +846,14 @@ pub fn validate(film: &Film) -> Report {
                              motion is a no-op that reads as if something would happen."
                                 .to_string(),
                         )
-                        .at_field(format!("{field_base}.filters")),
+                        .at_field(format!("{field_base}.filters[{motion_index}]")),
                     );
                 }
                 for (name, curve) in m.curves() {
                     check_curve(
                         &mut issues,
                         &loc,
-                        &format!("{field_base}.filters.motion.{name}"),
+                        &format!("{field_base}.filters[{motion_index}].motion.{name}"),
                         curve,
                         &["at", "value"],
                     );
@@ -650,13 +861,14 @@ pub fn validate(film: &Film) -> Report {
                 // Motion and the static transform filters both place the
                 // picture. Composing them has no defined order, so it is
                 // rejected rather than silently resolved one way.
-                let statics: Vec<&str> = clip
+                let statics: Vec<(usize, &str)> = clip
                     .filters
                     .iter()
-                    .filter_map(|f| match f {
-                        crate::model::Filter::Crop { .. } => Some("crop"),
-                        crate::model::Filter::Scale { .. } => Some("scale"),
-                        crate::model::Filter::Rotate { .. } => Some("rotate"),
+                    .enumerate()
+                    .filter_map(|(i, f)| match f {
+                        crate::model::Filter::Crop { .. } => Some((i, "crop")),
+                        crate::model::Filter::Scale { .. } => Some((i, "scale")),
+                        crate::model::Filter::Rotate { .. } => Some((i, "rotate")),
                         _ => None,
                     })
                     .collect();
@@ -668,12 +880,16 @@ pub fn validate(film: &Film) -> Report {
                             format!(
                                 "clip carries both `motion` and the static transform filter(s) \
                                  {}",
-                                statics.join(", ")
+                                statics
+                                    .iter()
+                                    .map(|(_, n)| *n)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
                             ),
                             "An animated transform already moves the picture. Fold the static \
                              value in as a key on the matching curve.",
                         )
-                        .at_field(format!("{field_base}.filters")),
+                        .at_field(format!("{field_base}.filters[{}]", statics[0].0)),
                     );
                 }
             }
@@ -800,7 +1016,10 @@ pub fn validate(film: &Film) -> Report {
             .fps
             .seconds_to_frames(asset.media.duration)
             .max(0) as u32;
-        if declared <= 0 {
+        // `declared` is a `u32`, so `<= 0` could only ever mean `== 0`; spelled
+        // that way because the `as u32` above is where the negativity would have
+        // come from, and saying it twice would hide that.
+        if declared == 0 {
             continue;
         }
         // The renderer stops at the first hole, so a sequence is only sound when
@@ -812,7 +1031,7 @@ pub fn validate(film: &Film) -> Report {
                 issues.push(
                     Issue::error(
                         "E033",
-                        &format!("asset {}", asset.id),
+                        format!("asset {}", asset.id),
                         format!(
                             "frame sequence declares {declared} frames but {found} are on disk",
                         ),
@@ -908,6 +1127,10 @@ mod tests {
             at: Frame(at),
             speed: 1.0,
             speed_curve: None,
+            opacity: 1.0,
+            blend: crate::model::BlendMode::Normal,
+            grade: None,
+            pivot: None,
             transition_in: None,
             filters: vec![],
             caption: None,
@@ -1147,6 +1370,7 @@ mod tests {
         f.tracks.push(Track {
             id: "V1".into(),
             kind: TrackKind::Video,
+            order: 0,
             muted: false,
             clips: vec![clip("c1", "a", 0, 240), clip("c2", "a", 240, 240)],
         });

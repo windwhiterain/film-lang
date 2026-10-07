@@ -192,9 +192,45 @@ mod tests {
         );
     }
 
+    /// The version is pinned to a literal on purpose, and the bump is not
+    /// cosmetic.
+    ///
+    /// An old binary reading a newer document does not fail: `serde` ignores the
+    /// fields it has never heard of, so `track.order`, `clip.opacity`,
+    /// `clip.blend`, `clip.grade` and `clip.pivot` all vanish and the renderer
+    /// produces a *different film* with exit code 0. Nothing downstream can
+    /// notice, because there is no error to notice — which is why the only
+    /// defence is that the version string is compared exactly, and why adding a
+    /// field means adding a version.
     #[test]
     fn schema_states_its_version() {
-        assert_eq!(SCHEMA_VERSION, "film-lang/1");
+        assert_eq!(SCHEMA_VERSION, "film-lang/3");
+    }
+
+    /// The other half of the same claim: a document written for an older build is
+    /// *refused*, not quietly rendered. `/3` exists because of `/1`'s tracks
+    /// having no `order` and no way to name a blend mode, so an old document is
+    /// one this build cannot honestly render — and saying so is better than
+    /// rendering it as something it did not ask for.
+    #[test]
+    fn a_document_from_an_older_build_is_refused_r_than_rendered() {
+        for older in ["film-lang/1", "film-lang/2"] {
+            let film = Film {
+                schema_version: older.to_string(),
+                ..Film::default()
+            };
+            let report = crate::validate::validate(&film);
+            let issue = report
+                .issues
+                .iter()
+                .find(|i| i.code == "E001")
+                .unwrap_or_else(|| panic!("{older} must be refused, got {:?}", report.render()));
+            assert!(
+                issue.message.contains(older) && issue.message.contains(SCHEMA_VERSION),
+                "E001 must name both versions so an agent can see what it is holding: {}",
+                issue.message
+            );
+        }
     }
 
     #[test]

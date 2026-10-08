@@ -471,18 +471,27 @@ fn the_declared_source_colour_is_kept_in_the_plan_where_a_reader_can_see_it() {
     );
     let plan = Plan::compile_with(
         &film,
-        film_exec::plan::SourceColour {
+        Some(film_exec::plan::SourceColour {
             matrix: film_exec::plan::ColourMatrix::Bt601,
             range: film_exec::plan::ColourRange::Full,
             siting: film_exec::plan::Siting::Jpeg,
-        },
+        }),
         film_exec::plan::Working::GammaSrgb,
     )
     .expect("a valid film");
     let json = serde_json::to_string(&plan).expect("serialisable");
     assert!(json.contains("\"siting\":\"jpeg\""), "{json}");
     assert!(json.contains("\"working\":\"gamma_srgb\""), "{json}");
-    assert_eq!(plan.layers[0].colour.matrix_name(), "smpte170m");
-    assert_eq!(plan.layers[0].colour.range_name(), "pc");
-    assert_eq!(plan.layers[0].colour.siting().offset(), 0.0);
+    assert_eq!(
+        film_exec::plan::matrix_name(plan.layers[0].colour.matrix),
+        "smpte170m"
+    );
+    assert_eq!(
+        film_exec::plan::range_name(plan.layers[0].colour.range),
+        "pc"
+    );
+    assert_eq!(
+        film_exec::plan::chroma_siting(plan.layers[0].colour.siting).offset(),
+        0.0
+    );
 }

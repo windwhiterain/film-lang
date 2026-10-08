@@ -157,8 +157,7 @@ fn black_to_white(name: &str, len: i64, d: i64) -> (Film, PathBuf) {
 }
 
 fn plan_of(film: &Film, working: Working) -> Plan {
-    Plan::compile_with(film, film_exec::plan::SourceColour::default(), working)
-        .expect("a film the validator accepts")
+    Plan::compile_with(film, None, working).expect("a film the validator accepts")
 }
 
 /// A lossless CPU output. The point of the read-back assertions is to measure

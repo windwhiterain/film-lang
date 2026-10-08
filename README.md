@@ -204,6 +204,12 @@ cargo test
 | 带 UTF-8 BOM 的文档读不了——而 BOM 正是本机 PowerShell 写出来的 | `document_bom.rs::a_film_document_with_a_bom_loads` |
 | `look draft` 用散文教 agent 手工把原点加到每个 finding 上 | `gate_frame_origin.rs::the_draft_payload_names_the_flag_instead_of_asking_the_reader_to_add_it` |
 | 测试的临时目录「进入即销毁」，并行跑互相删除，结果取决于调度 | `support::scratch` 每次调用独占目录（无独立测试，改的是地雷本身） |
+| 小于画布的画面被画在角上：`bbox` 说居中，掩码说角落，两者差 `(1-s)*pivot`，而缩放恰为 1 时差为 0 | `geom_coverage.rs::a_picture_smaller_than_its_canvas_is_centred_at_every_scale`；变异验证五个方向各由一条测试独力钉住 |
+| 窗口窄于画面时，`Sampler` 用窗口宽当行步长，而平面按整幅画面分配——每个采样都读错行，且窗口恰为画面时不可见 | `geometry.rs::a_crop_window_is_the_first_thing_that_happens` |
+| `the_composition_order_is_crop_then_rotate` 的 fixture 点亮了 `(0,1)` 而注释写 `(3,1)`，于是这个顺序测试一直在放水 | 改用按坐标点亮的 `light()`；与上一行的 stride 缺陷互相掩盖，各自修好才暴露对方 |
+| 一份片子里的每个素材都被读成同一个色彩信念，SD 插片接 HD 母版**无法表达** | `film-exec/tests/source_colour.rs::each_layer_is_read_as_the_colour_its_own_asset_declared` |
+| 未声明色彩的素材被静默当成 BT.709 limited 读入 | `source_colour.rs::an_asset_that_declares_nothing_is_named_in_the_notes`（按 id 点名一次，不是每 clip 一次） |
+| BT.240 被映射成 BT.709，真素材解码成另一个颜色而 plan 仍报告作者要的 matrix | `source_colour.rs::smpte240_is_not_decoded_as_bt709` 与 `every_matrix_round_trips_a_saturated_red` |
 
 ## 设计文档
 
@@ -220,6 +226,7 @@ cargo test
 | 0003 | 音频在 f64 采样域混合，不在 filtergraph 里 | `amix` 归一化造成 +37.9 dB 斜坡；11 ms 音画漂移 |
 | 0004 | ffmpeg 只是编解码器与色彩转换器 | 静默的格式重协商丢掉 alpha；`auto` 色度采样位置 |
 | 0005 | libass 光栅化字幕，我们合成结果 | libass 是静态链接的、无法 FFI 调用；三次静默字幕失败 |
+| 0006 | 素材色彩要么在文档里声明，要么被点名为猜测 | 一个 `compile_with` 参数表达不了 SD 插片接 HD 母版 |
 
 每一篇都记录**驱动它的实测**与它付出的代价，而不是只写下结论；
 与具体机器相关的数字（墙钟吞吐、争用下的峰值工作集）在记录里会写明是哪台机器。

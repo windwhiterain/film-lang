@@ -25,7 +25,7 @@ pub use encoder::{
     substitute_candidates, substitute_for, working_substitute_for,
 };
 pub use exec::{MediaError, run, run_bytes, run_for_stderr, tool_path};
-pub use probe::{probe, probe_raw, stream_durations};
+pub use probe::{colour_of, probe, probe_raw, stream_durations};
 pub use sequence::{
     IMAGE2_DEMUXER, SequenceMatch, SequenceScan, probe_sequence, resolve_pattern, scan_sequence,
     sequence_pattern,

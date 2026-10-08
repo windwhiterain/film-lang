@@ -253,6 +253,7 @@ preview.rs  预览四形态
 | [0003](../docs/decisions/0003-audio-in-the-f64-sample-domain.md) | 音频在 f64 采样域混音 | `amix` 归一化造成 +37.9 dB 斜坡;11 ms 漂移 → 0 样本 |
 | [0004](../docs/decisions/0004-ffmpeg-as-codec.md) | FFmpeg 只做编解码与色彩转换 | 格式重协商静默丢 alpha;`auto` siting 不可依赖 |
 | [0005](../docs/decisions/0005-libass-rasterises-captions.md) | libass 光栅化,合成仍归我们 | libass 静态链入无法 FFI;三个选项各自静默丢字幕 |
+| [0006](../docs/decisions/0006-source-colour-is-stated-in-the-document.md) | 素材色彩要么在文档里声明,要么被点名为猜测 | 一个 `compile_with` 参数表达不了 SD 插片接 HD 母版 |
 
 **每条实测都指向一份 ADR,而不是停在本文里。** 只活在提交信息里的探针结果,
 在跑它的人离开之后就不存在了。
@@ -275,10 +276,11 @@ preview.rs  预览四形态
 | 158 个 JPEG 顶着 `.png` 名字进解码器 | 0004 |
 | libass 主色 alpha 不可观测(`&H00`/`&H7F`/`&HFF` 亮像素 1255/1255/1180) | 0005 |
 | ffmpeg `ass` 滤镜三个承重选项:`format=rgba` 在输入图内、`alpha=1`、路径冒号转义 | 0005 |
+| BT.240 的合成器系数不是 BT.709 的别名:按 Kr 0.240 / Kb 0.110 推导,红通道往返失败当场暴露了先前六个编造的数字 | 0006 |
 
 **仍然只存在于代码注释里、没有 ADR 的已知缺陷**(合并前必须带走):
-`numeric::atempo_stages` 在 `speed <= 0` 不终止(其 doc 公开承认);
-`film_exec::plan::SourceColour::DEFAULT` 是声明式猜测(`MediaInfo` 无色彩属性)。
+`numeric::atempo_stages` 在 `speed <= 0` 不终止(其 doc 公开承认)。
+(原第二条「`SourceColour::DEFAULT` 是声明式猜测」已随 §8.6 关闭。)
 
 ---
 
@@ -379,13 +381,46 @@ left = centred_offset(canvas.0, bbox_width) + round(pan.x)   // 旋转
 
 | 缺陷 | 为什么没修 |
 |---|---|
-| 素材色彩属性不在 IR,`SourceColour::DEFAULT` 是猜测 | `Plan::compile_with` 已预留接口,落地是改一个调用点;`film-ir` 现已让出写权,是最后一项 |
+| ~~素材色彩属性不在 IR~~ **已修** | 见 §8.6 |
 | `numeric::atempo_stages` 在 `speed <= 0` 不终止 | E029 已要求 `speed_curve` 每键 > 0,validate 后不可达;但它现在是 `film-exec` 的公开 API |
 | libass 无视字幕主色的 alpha 字节(`#FFFFFF00` == `#FFFFFFFF`) | libass 行为,绕它就得让字幕对自己的样式撒谎;已报告,见 ADR 0005 |
 | `look draft` 标 `"gateable": false` 但无人强制 | `gate` 是独立调用,两者之间无状态传递;做跨调用状态是更大的设计问题,不在本轮 |
 | `Transform::place` 里「窗口不含任何像素则返回 `None`」的零尺寸早退无测试 | 变异验证发现:跳过它,30 条测试无一变红。但它当前**不可达**——`numeric::even_pixel` 最小返回 2,窗口宽高不会为 0。属于未测而非测错 |
 
-### 8.6 SPEC 自身的一条已作废条目
+### 8.6 素材色彩属性已在 IR(已修)
+
+`SourceColour` 从 `film-exec` 移入 `film-ir`,`MediaInfo::colour` 携带它。
+`SCHEMA_VERSION` → `film-lang/4`。
+
+**为什么类型要搬家**:只要它住在 `film-exec` 且只是 `Plan::compile_with` 的一个
+参数,「一份片子里的每个素材都被读成同一个信念」就**无法表达**,而不只是不安全。
+SD 插片接 HD 母版是常规剪辑,而一个参数表达不了它。
+
+**三个刻意的选择**:
+
+1. **`Option`,不是带 serde 默认的字段。** 未声明 = 键根本不出现在 JSON 里。
+   否则下一个读者分不清「声明过」和「默认值」——而这正是这个字段要消除的
+   那种不可见性。强制它的测试:`an_asset_that_declares_no_colour_writes_no_colour_key`。
+2. **探测要么给全,要么不给。** 只报 `color_space` 而不报 range 的流不是「知道一半」,
+   是有人填了一个字段其余留默认。补全它就是合成器替作者猜。
+   强制它的测试:`a_partially_described_stream_declares_nothing`。
+3. **只带三项,不带 `primaries` / `transfer`。** 合成器做的是 YUV↔线性工作光的转换,
+   它需要的是 matrix / range / siting;primaries 与 transfer 是**外观**变换的性质,
+   本合成器不做那个变换。带上它们等于声称会遵守它们。
+   强制它的测试:`the_colour_enums_are_closed_at_exactly_the_three_the_compositor_honours`。
+
+**BT.240 是真的矩阵,不是 BT.709 的别名**。IR 能写 `smpte240`,而把它映射到
+BT.709 会让一个真的 BT.240 素材解码成另一个颜色、plan 还报告着作者要的 matrix。
+所以 `film_exec::colour::YuvMatrix::Bt240` 按 Kr 0.240 / Kb 0.110 推导了自己的系数
+(`2(1-Kr)`、`2(1-Kb)`、`-0.5K/(1-Kother)`,与另外两个同式)。
+ffmpeg 的 `in_color_matrix` 不接受裸 `smpte240m`,故用 `fcc`;
+**plan report 打印声明名而非 ffmpeg 名**,所以这个替换看得见。
+
+**fallback 仍存在,但被命名**。解码总得相信点什么,所以空缺仍读作
+`SourceColour::DEFAULT`;不同之处是 `Layer::colour_is_declared` 把它与声明分开,
+且每个空缺素材在 `Plan::notes` 里**按 id 点名一次**(`O(assets)`,不是每 clip 一次)。
+
+### 8.7 SPEC 自身的一条已作废条目
 
 原表列了「`stage` 缺 `plan:`」。**该条不再成立**:CLI 重接时独立的 `plan` 与
 `render` 命令已被删除,`run --plan-only` 取代了前者。没有 `plan` 命令,就没有

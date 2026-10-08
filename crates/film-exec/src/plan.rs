@@ -59,118 +59,89 @@ pub struct Rect {
 /// which matrix or which range produced it. So the decode boundary has to state
 /// all three, and the compositor has to trust the statement.
 ///
-/// `film_ir::MediaInfo` does not carry `matrix` / `range` / `primaries` /
-/// `transfer` yet — SPEC §8 lists that as a defect to fix, and it belongs to
-/// the phase that adds them. Until then this is a *declared* belief with a
-/// documented default, not a probe result, and the honest consequence is stated
-/// on [`SourceColour::default`]. The enum names here carry no coefficients:
-/// the matrices themselves stay in `crate::colour`, so there is exactly
-/// one table of them in the project.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceColour {
-    pub matrix: ColourMatrix,
-    pub range: ColourRange,
-    pub siting: Siting,
+/// The type itself now lives in `film_ir`, because a statement about a source
+/// belongs to the document rather than to the compositor: while it lived here,
+/// the only way to reach it was a parameter of [`Plan::compile_with`], so every
+/// asset in a film was read as one belief and a mixed-source document could not
+/// be expressed at all. What stays here is the *conversion* into
+/// [`crate::colour`], which is this crate's arithmetic and cannot live one layer
+/// down.
+pub use film_ir::{ColourMatrix, ColourRange, Siting, SourceColour};
+
+/// The luma/chroma basis, as the arithmetic names it.
+pub fn yuv_matrix(matrix: ColourMatrix) -> YuvMatrix {
+    match matrix {
+        ColourMatrix::Bt601 => YuvMatrix::Bt601,
+        ColourMatrix::Bt709 => YuvMatrix::Bt709,
+        ColourMatrix::Smpte240 => YuvMatrix::Bt240,
+    }
 }
 
-/// The luma/chroma basis of a source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ColourMatrix {
-    /// Kr 0.299, Kb 0.114 — SD.
-    Bt601,
-    /// Kr 0.2126, Kb 0.0722 — HD and above.
-    #[default]
-    Bt709,
+/// The code range, as the arithmetic names it.
+pub fn code_range(range: ColourRange) -> CodeRange {
+    match range {
+        ColourRange::Limited => CodeRange::Limited,
+        ColourRange::Full => CodeRange::Full,
+    }
 }
 
-/// The code range a source stores.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ColourRange {
-    /// Studio swing, luma 16..=235.
-    #[default]
-    Limited,
-    /// Full swing, 0..=255.
-    Full,
+/// Where the chroma samples sit, as the arithmetic names it.
+pub fn chroma_siting(siting: Siting) -> ChromaSiting {
+    match siting {
+        Siting::Mpeg2 => ChromaSiting::Mpeg2,
+        Siting::Jpeg => ChromaSiting::Jpeg,
+    }
 }
 
-/// Where a source's chroma samples sit on its luma grid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Siting {
-    /// Centred: a chroma sample covers the pair of luma columns it sits between.
-    #[default]
-    Mpeg2,
-    /// Left-sited (JPEG): a chroma sample sits on the leftmost column it covers.
-    Jpeg,
+/// The ffmpeg spelling of the matrix, for `scale=in_color_matrix`.
+///
+/// Spelled as ffmpeg names them rather than as this project names them:
+/// `smpte170m` is what ffmpeg calls BT.601, and asking for `bt601` works
+/// only on some builds and fails on others, which is not a distinction
+/// worth carrying.
+///
+/// BT.240 has no spelling ffmpeg accepts for `in_color_matrix` — the filter
+/// takes `auto`, `bt709`, `fcc`, `bt601`, `smpte170m`, `smpte240m` and
+/// `bt2020ncl`, and rejects the bare name — so this asks for `fcc`. **The
+/// plan report prints the declared name** rather than this one, so a
+/// substitution cannot hide behind an argument.
+pub fn matrix_name(matrix: ColourMatrix) -> &'static str {
+    match matrix {
+        ColourMatrix::Bt601 => "smpte170m",
+        ColourMatrix::Bt709 => "bt709",
+        ColourMatrix::Smpte240 => "fcc",
+    }
 }
 
-impl SourceColour {
-    /// The decode boundary's belief when the IR does not say.
-    ///
-    /// **BT.709, limited range, centred chroma** — the right answer for HD
-    /// delivery and the wrong answer for an SD or full-range source, and the
-    /// project cannot currently tell those apart because `MediaInfo` does not
-    /// carry the attributes. Consequences of guessing wrong, for the record:
-    /// a full-range source read as limited loses contrast in the shadows; an
-    /// SD source read as BT.709 shifts saturated reds. Neither raises an error,
-    /// which is precisely why the value is explicit and serialised rather than
-    /// inferred at the decoder — a wrong belief is now visible in `--plan-only`
-    /// output instead of invisible in a filter string.
-    pub const DEFAULT: SourceColour = SourceColour {
-        matrix: ColourMatrix::Bt709,
-        range: ColourRange::Limited,
-        siting: Siting::Mpeg2,
+/// `tv` is studio swing, `pc` is full swing. Neither is a word.
+pub fn range_name(range: ColourRange) -> &'static str {
+    match range {
+        ColourRange::Limited => "tv",
+        ColourRange::Full => "pc",
+    }
+}
+
+/// A source's colour in the words the IR spells it in.
+///
+/// The **declared** names, not the ffmpeg ones, so a reader auditing
+/// `--plan-only` sees `bt709` where the document said `bt709` and can tell when
+/// the decoder was handed something else. `matrix_name` is where a substitution
+/// would hide; this is where it has to be visible.
+pub fn describe_colour(colour: &SourceColour) -> String {
+    let matrix = match colour.matrix {
+        ColourMatrix::Bt601 => "bt601",
+        ColourMatrix::Bt709 => "bt709",
+        ColourMatrix::Smpte240 => "smpte240",
     };
-
-    pub fn matrix(&self) -> YuvMatrix {
-        match self.matrix {
-            ColourMatrix::Bt601 => YuvMatrix::Bt601,
-            ColourMatrix::Bt709 => YuvMatrix::Bt709,
-        }
-    }
-
-    pub fn range(&self) -> CodeRange {
-        match self.range {
-            ColourRange::Limited => CodeRange::Limited,
-            ColourRange::Full => CodeRange::Full,
-        }
-    }
-
-    pub fn siting(&self) -> ChromaSiting {
-        match self.siting {
-            Siting::Mpeg2 => ChromaSiting::Mpeg2,
-            Siting::Jpeg => ChromaSiting::Jpeg,
-        }
-    }
-
-    /// The ffmpeg spelling of the matrix, for `scale=in_color_matrix`.
-    ///
-    /// Spelled as ffmpeg names them rather than as this crate names them:
-    /// `smpte170m` is what ffmpeg calls BT.601, and asking for `bt601` works
-    /// only on some builds and fails on others, which is not a distinction
-    /// worth carrying.
-    pub fn matrix_name(&self) -> &'static str {
-        match self.matrix {
-            ColourMatrix::Bt601 => "smpte170m",
-            ColourMatrix::Bt709 => "bt709",
-        }
-    }
-
-    /// `tv` is studio swing, `pc` is full swing. Neither is a word.
-    pub fn range_name(&self) -> &'static str {
-        match self.range {
-            ColourRange::Limited => "tv",
-            ColourRange::Full => "pc",
-        }
-    }
-}
-
-impl Default for SourceColour {
-    fn default() -> Self {
-        SourceColour::DEFAULT
-    }
+    let range = match colour.range {
+        ColourRange::Limited => "limited",
+        ColourRange::Full => "full",
+    };
+    let siting = match colour.siting {
+        Siting::Mpeg2 => "mpeg2",
+        Siting::Jpeg => "jpeg",
+    };
+    format!("{matrix} / {range} / {siting}")
 }
 
 /// The domain the compositor's arithmetic happens in.
@@ -298,6 +269,20 @@ pub struct Layer {
     pub src_out: Frame,
     pub speed: SpeedSpec,
     pub colour: SourceColour,
+    /// Whether [`Layer::colour`] was **stated** or **defaulted**.
+    ///
+    /// A decode has to believe something, so a source that declares nothing is
+    /// read as [`SourceColour::DEFAULT`] rather than refused — refusing would
+    /// make every document that predates the field unrenderable, and the field
+    /// is new. But the belief is kept apart from the statement, because a caller
+    /// that publishes `--plan-only` has to be able to say which is which, and a
+    /// full-range source read as limited loses shadow contrast silently.
+    ///
+    /// "Stated" covers both the document and an explicit
+    /// [`Plan::compile_with`] override: the question is **who chose this
+    /// colour**, not whether it came from JSON. An override is a caller naming a
+    /// colour on purpose, which is the opposite of a guess.
+    pub colour_is_declared: bool,
     pub dest: Rect,
     /// The join this clip *introduces*, resolved at compile time.
     ///
@@ -565,20 +550,30 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Compile a film. Pure: no I/O, no clock, no subprocess.
+    /// Compile a film, reading each source's colour from the document.
+    ///
+    /// This is the path a caller should use. [`Plan::compile_with`] remains for
+    /// a caller that wants to override what the document says — a preview, or a
+    /// test — and it is no longer the only way to reach a colour, because a
+    /// document now carries one per asset.
     pub fn compile(film: &Film) -> Result<Plan, ExecError> {
-        Self::compile_with(film, SourceColour::DEFAULT, Working::Linear)
+        Self::compile_with(film, None, Working::Linear)
     }
 
-    /// Compile a film with the working space and source colour spelled out.
+    /// Compile a film with the working space spelled out, and optionally a
+    /// source colour that **overrides** the document.
     ///
-    /// Both parameters exist because `film_ir::Film` does not carry them yet
-    /// (SPEC §8 lists both as defects to fix). Threading them through here
-    /// means adding the IR fields later is a change of one call site rather
-    /// than a change of every consumer.
+    /// `None` is the normal case and reads each asset's own declaration; the
+    /// override exists because a preview at a different working space may
+    /// legitimately want to see a source as something else, and because a test
+    /// needs to state a colour without building a whole document to say it.
+    ///
+    /// The `working` half is still a parameter rather than a field: the working
+    /// space is a property of the *render*, not of the material, and SPEC §3
+    /// keeps it on the output rather than on every source.
     pub fn compile_with(
         film: &Film,
-        colour: SourceColour,
+        override_colour: Option<SourceColour>,
         working: Working,
     ) -> Result<Plan, ExecError> {
         refuse_unrenderable(film)?;
@@ -594,6 +589,23 @@ impl Plan {
         let mut beds: Vec<AudioBed> = Vec::new();
         let mut cues: Vec<Captions> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
+        // Every asset whose colour nobody declared, named once. The fallback to
+        // `SourceColour::DEFAULT` is unavoidable — a decode has to believe
+        // something — but a belief that appears once per clip is noise and a
+        // belief that appears nowhere is invisible. This is the middle: an asset
+        // is listed, by id, with the colour it is being read as.
+        //
+        // `O(assets)`, not `O(clips × assets)`: an asset used by forty clips is
+        // still one line.
+        for asset in &film.assets {
+            if asset.media.colour.is_none() {
+                notes.push(format!(
+                    "asset `{}` declares no colour; read as {}",
+                    asset.id,
+                    describe_colour(&SourceColour::DEFAULT),
+                ));
+            }
+        }
         let mut total = Frame(0);
         // `(layer slot, kind, frames)` for every join a clip declares, wired to
         // both of its sides once the layer order is final.
@@ -726,6 +738,14 @@ impl Plan {
                 }
 
                 let speed = SpeedSpec::from_clip(clip)?;
+                // What this asset's pixels are, as the document says. Declared
+                // per asset rather than per film, which is the whole reason the
+                // type moved into the IR: a document mixing an SD source with an
+                // HD one is ordinary, and a single `compile_with` parameter
+                // could not express it.
+                let colour =
+                    override_colour.unwrap_or(asset.media.colour.unwrap_or(SourceColour::DEFAULT));
+                let colour_is_declared = override_colour.is_some() || asset.media.colour.is_some();
                 let timing = LayerTiming::new(
                     clip.at,
                     clip.src_in,
@@ -765,6 +785,7 @@ impl Plan {
                     src_out: clip.src_out,
                     speed,
                     colour,
+                    colour_is_declared,
                     dest: Rect {
                         x: 0,
                         y: 0,

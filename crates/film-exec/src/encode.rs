@@ -66,7 +66,7 @@ use film_ir::Fps;
 
 use crate::colour::{Range as CodeRange, Rgb, YuvMatrix};
 use crate::parallel::{self, Threads};
-use crate::plan::{ColourMatrix, ColourRange};
+use crate::plan::{ColourMatrix, ColourRange, code_range, matrix_name, range_name, yuv_matrix};
 use crate::{Canvas, ExecError, tool_path};
 
 /// The pixel format frames are handed to the encoder in. Full chroma, 16-bit.
@@ -155,17 +155,11 @@ impl EncodeSpec {
     }
 
     pub fn output_matrix(&self) -> YuvMatrix {
-        match self.matrix {
-            ColourMatrix::Bt601 => YuvMatrix::Bt601,
-            ColourMatrix::Bt709 => YuvMatrix::Bt709,
-        }
+        yuv_matrix(self.matrix)
     }
 
     pub fn output_range(&self) -> CodeRange {
-        match self.range {
-            ColourRange::Limited => CodeRange::Limited,
-            ColourRange::Full => CodeRange::Full,
-        }
+        code_range(self.range)
     }
 }
 
@@ -495,14 +489,8 @@ pub fn encode_args(out: &Path, spec: &EncodeSpec) -> Vec<String> {
 
 /// The 4:4:4 to 4:2:0 reduction, with the output's colour named.
 pub fn output_filter(spec: &EncodeSpec) -> String {
-    let range = match spec.range {
-        ColourRange::Limited => "tv",
-        ColourRange::Full => "pc",
-    };
-    let matrix = match spec.matrix {
-        ColourMatrix::Bt601 => "smpte170m",
-        ColourMatrix::Bt709 => "bt709",
-    };
+    let range = range_name(spec.range);
+    let matrix = matrix_name(spec.matrix);
     format!(
         "scale=in_range={range}:out_range={range}:\
          in_color_matrix={matrix}:out_color_matrix={matrix}:\

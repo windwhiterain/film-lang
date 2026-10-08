@@ -146,6 +146,7 @@ pub fn asset(id: &str, path: &str) -> Asset {
             audio_channels: None,
             sample_rate: None,
             size_bytes: None,
+            colour: None,
         },
         rights: None,
         shots: vec![],

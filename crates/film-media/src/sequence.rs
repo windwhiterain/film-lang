@@ -180,6 +180,10 @@ pub fn probe_sequence(dir: &Path, fps: Fps) -> Result<MediaInfo, MediaError> {
                 .map(|m| m.len())
                 .sum(),
         ),
+        // Carried from the frame that was probed. A sequence is one source, not
+        // `n` sources, and a frame that declared no colour leaves the whole
+        // sequence undeclared rather than guessing per frame.
+        colour: info.colour,
     })
 }
 
@@ -371,6 +375,10 @@ fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
         audio_channels: None,
         sample_rate: None,
         size_bytes: None,
+        // The same reading as `probe`, for the same reason: a PNG carries no
+        // colour attributes at all, so this is `None` and the plan reports the
+        // assumption rather than the plan claiming a probe it did not make.
+        colour: video.and_then(crate::probe::colour_of),
     })
 }
 

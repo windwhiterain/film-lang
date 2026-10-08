@@ -52,7 +52,9 @@ use std::thread::{self, JoinHandle};
 use film_ir::Frame;
 
 use crate::colour::{Rgb, Yuv};
-use crate::plan::{Layer, SourceColour};
+use crate::plan::{
+    Layer, SourceColour, chroma_siting, code_range, matrix_name, range_name, yuv_matrix,
+};
 use crate::sequence::SequenceInput;
 use crate::{Canvas, ExecError, Working, tool_path};
 
@@ -185,8 +187,8 @@ pub fn to_working_planes(
     out: &mut [f32],
     pixels: usize,
 ) {
-    let matrix = colour.matrix();
-    let range = colour.range();
+    let matrix = yuv_matrix(colour.matrix);
+    let range = code_range(colour.range);
     let working = working.as_colour();
     for i in 0..pixels {
         let Rgb { r, g, b } = matrix.yuv_to_rgb(Yuv {
@@ -507,9 +509,9 @@ pub fn scale_filter(layer: &Layer, width: u32, height: u32, config: &DecodeConfi
          in_color_matrix={matrix}:out_color_matrix={matrix}:\
          in_h_chr_pos={h_pos}:in_v_chr_pos={v_pos}:\
          flags={flags},format={pix_fmt}",
-        in_range = colour.range_name(),
-        matrix = colour.matrix_name(),
-        h_pos = (colour.siting().offset() * 256.0).round() as i32,
+        in_range = range_name(colour.range),
+        matrix = matrix_name(colour.matrix),
+        h_pos = (chroma_siting(colour.siting).offset() * 256.0).round() as i32,
         v_pos = 128,
         pix_fmt = PIX_FMT,
     )

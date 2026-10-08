@@ -12,6 +12,7 @@ the people who ran it move on.
 | [0003](0003-audio-in-the-f64-sample-domain.md) | Audio is mixed in the f64 sample domain, not in a filtergraph | `amix` normalisation ramp of +37.9 dB; 11 ms A/V drift |
 | [0004](0004-ffmpeg-as-codec.md) | FFmpeg is a codec and a colour converter, and nothing else | silent format re-negotiation dropping alpha; `auto` siting |
 | [0005](0005-libass-rasterises-captions.md) | libass rasterises our captions; we composite the result | libass statically linked, not FFI-able; three silent caption failures |
+| [0006](0006-source-colour-is-stated-in-the-document.md) | A source's colour is stated in the document, or it is named as a guess | one `compile_with` parameter could not express an SD insert cut against an HD master |
 
 ## How to read these
 

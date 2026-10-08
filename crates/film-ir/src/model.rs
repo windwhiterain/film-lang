@@ -9,7 +9,7 @@ use super::time::{Fps, Frame};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: &str = "film-lang/3";
+pub const SCHEMA_VERSION: &str = "film-lang/4";
 
 // ---------------------------------------------------------------- meta
 
@@ -80,6 +80,87 @@ pub struct MediaInfo {
     pub sample_rate: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    /// What the source's own pixels are, as probed.
+    ///
+    /// `None` means **not declared**, which is not the same as "BT.709 limited":
+    /// it means nobody has said, and `SourceColour::DEFAULT` is the belief the
+    /// compositor falls back to. Keeping the two apart is the whole point — a
+    /// probe that could not read the attributes must not be able to write an
+    /// answer that later reads as if it had.
+    ///
+    /// An empty object is a complete statement and is checked as one, so a
+    /// document cannot claim an HD studio-swing source without naming it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<SourceColour>,
+}
+
+/// What a source's pixels are, as declared.
+///
+/// Moved here from `film-exec::plan` unchanged in meaning, because the IR is
+/// where a statement about a source belongs: while this lived in the compositor,
+/// the only way to reach it was a parameter of `Plan::compile_with`, so every
+/// asset in a film was read as one belief and a mixed-source document could not
+/// be expressed at all.
+///
+/// The enum names carry no coefficients — the matrices themselves stay in
+/// `film-exec::colour`, so the project has exactly one table of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SourceColour {
+    pub matrix: ColourMatrix,
+    pub range: ColourRange,
+    pub siting: Siting,
+}
+
+impl SourceColour {
+    /// The belief the compositor falls back to when the IR does not say.
+    ///
+    /// **BT.709, limited range, centred chroma** — the right answer for HD
+    /// delivery and the wrong answer for an SD or full-range source.
+    /// Consequences of guessing wrong, for the record: a full-range source read
+    /// as limited loses contrast in the shadows; an SD source read as BT.709
+    /// shifts saturated reds. Neither raises an error, which is why a source
+    /// that says nothing stays `None` here and the plan report says so, rather
+    /// than being quietly written out as an answer.
+    pub const DEFAULT: SourceColour = SourceColour {
+        matrix: ColourMatrix::Bt709,
+        range: ColourRange::Limited,
+        siting: Siting::Mpeg2,
+    };
+}
+
+/// The luma/chroma basis of a source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ColourMatrix {
+    /// Kr 0.299, Kb 0.114 — SD.
+    Bt601,
+    /// Kr 0.2126, Kb 0.0722 — HD and above.
+    #[default]
+    Bt709,
+    /// Kr 0.240, Kb 0.110 — Adobe. Rare, and not derivable from a width.
+    Smpte240,
+}
+
+/// The code range a source stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ColourRange {
+    /// Studio swing, luma 16..=235.
+    #[default]
+    Limited,
+    /// Full swing, 0..=255.
+    Full,
+}
+
+/// Where a source's chroma samples sit on its luma grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Siting {
+    /// Centred: a chroma sample covers the pair of luma columns it sits between.
+    #[default]
+    Mpeg2,
+    /// Left-sited (JPEG): a chroma sample sits on the leftmost column it covers.
+    Jpeg,
 }
 
 /// Where a shot boundary landed, from `film-lang shot detect`.
@@ -1175,6 +1256,7 @@ mod tests {
                 audio_channels: Some(2),
                 sample_rate: Some(48_000),
                 size_bytes: None,
+                colour: None,
             },
             rights: None,
             shots: Vec::new(),

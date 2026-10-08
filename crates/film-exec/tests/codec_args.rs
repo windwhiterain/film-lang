@@ -157,10 +157,10 @@ fn the_matrix_choice_is_named_in_the_spelling_ffmpeg_accepts() {
     );
     let bt601 = Plan::compile_with(
         &film,
-        film_exec::plan::SourceColour {
+        Some(film_exec::plan::SourceColour {
             matrix: film_exec::plan::ColourMatrix::Bt601,
             ..film_exec::plan::SourceColour::DEFAULT
-        },
+        }),
         Working::Linear,
     )
     .expect("a valid film");
@@ -419,7 +419,7 @@ fn a_plan_dump_names_the_working_space_with_specs_spelling() {
                 vec![clip("c", "a", 0, 24, 0)],
             )],
         ),
-        film_exec::plan::SourceColour::DEFAULT,
+        None,
         Working::GammaSrgb,
     )
     .expect("a valid film");

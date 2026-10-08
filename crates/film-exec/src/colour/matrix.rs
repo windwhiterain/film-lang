@@ -152,6 +152,15 @@ pub enum YuvMatrix {
     Bt601,
     /// Kr `0.2126`, Kb `0.0722`. HD and above.
     Bt709,
+    /// Kr `0.240`, Kb `0.110`. Adobe's basis, rare in the wild and not derivable
+    /// from a width the way the other two are.
+    ///
+    /// It is here because `film_ir::ColourMatrix` can now say `smpte240`, and the
+    /// alternative — mapping it to BT.709 — would decode a real BT.240 source
+    /// with the wrong matrix and report nothing. Every coefficient below is
+    /// derived from Kr and Kb by the same arithmetic as the two above it:
+    /// `2(1-Kr)`, `2(1-Kb)`, `2(1-Kb)Kb/Kg` and `2(1-Kr)Kr/Kg`.
+    Bt240,
 }
 
 impl YuvMatrix {
@@ -173,6 +182,13 @@ impl YuvMatrix {
                 g: yuv.y - 0.187324 * yuv.cb - 0.468124 * yuv.cr,
                 b: yuv.y + 1.8556 * yuv.cb,
             },
+            // Kr 0.240, Kb 0.110, Kg 0.650: `2(1-Kr)`, `2(1-Kb)`,
+            // `2(1-Kb)Kb/Kg` and `2(1-Kr)Kr/Kg`.
+            YuvMatrix::Bt240 => Rgb {
+                r: yuv.y + 1.52 * yuv.cr,
+                g: yuv.y - 0.301231 * yuv.cb - 0.561231 * yuv.cr,
+                b: yuv.y + 1.78 * yuv.cb,
+            },
         }
     }
 
@@ -188,6 +204,16 @@ impl YuvMatrix {
                 y: 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b,
                 cb: -0.114572 * rgb.r - 0.385428 * rgb.g + 0.5 * rgb.b,
                 cr: 0.5 * rgb.r - 0.454153 * rgb.g - 0.045847 * rgb.b,
+            },
+            // Kr 0.240, Kb 0.110, Kg 0.650. The chroma rows are the same
+            // `-0.5*K/(1-Kother)` pattern as the two above, so this is a
+            // derivation rather than a second table of magic numbers: an
+            // earlier version of this file had six digits that were invented,
+            // and a round-trip test caught them immediately.
+            YuvMatrix::Bt240 => Yuv {
+                y: 0.24 * rgb.r + 0.65 * rgb.g + 0.11 * rgb.b,
+                cb: -0.134831 * rgb.r - 0.365169 * rgb.g + 0.5 * rgb.b,
+                cr: 0.5 * rgb.r - 0.427632 * rgb.g - 0.072368 * rgb.b,
             },
         }
     }

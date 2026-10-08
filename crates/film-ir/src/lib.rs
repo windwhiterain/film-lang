@@ -20,9 +20,10 @@ pub mod validate;
 
 pub use anim::{Curve, Interp, KeyValue, Timebase};
 pub use model::{
-    Asset, AudioTarget, BlendMode, CaptionBody, CaptionPosition, CaptionStyle, Clip, CropCurve,
-    Film, Filter, Grade, KELVIN_MAX, KELVIN_MIN, Knob, MediaInfo, MediaKind, Meta, Motion, Output,
-    Pivot, REFERENCE_KELVIN, Rights, SCHEMA_VERSION, Shot, Speed, Track, TrackKind, Transition,
+    Asset, AudioTarget, BlendMode, CaptionBody, CaptionPosition, CaptionStyle, Clip, ColourMatrix,
+    ColourRange, CropCurve, Film, Filter, Grade, KELVIN_MAX, KELVIN_MIN, Knob, MediaInfo,
+    MediaKind, Meta, Motion, Output, Pivot, REFERENCE_KELVIN, Rights, SCHEMA_VERSION, Shot, Siting,
+    SourceColour, Speed, Track, TrackKind, Transition,
 };
 pub use time::{Fps, FpsError, Frame, TimeParseError, parse_time};
 pub use validate::{Issue, Report, Severity, clip_len, validate};

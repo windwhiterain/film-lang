@@ -2704,6 +2704,7 @@ mod tests {
                 audio_channels: Some(2),
                 sample_rate: Some(48_000),
                 size_bytes: None,
+                colour: None,
             },
             rights: None,
             shots: vec![],

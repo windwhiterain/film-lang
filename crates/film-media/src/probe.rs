@@ -5,7 +5,7 @@
 //! forbids guessing.
 
 use crate::exec::{self, MediaError};
-use film_ir::{Fps, MediaInfo, MediaKind};
+use film_ir::{ColourMatrix, ColourRange, Fps, MediaInfo, MediaKind, Siting, SourceColour};
 use serde_json::Value;
 use std::path::Path;
 
@@ -131,6 +131,47 @@ pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
             .and_then(Value::as_str)
             .and_then(|s| s.parse::<u32>().ok()),
         size_bytes,
+        colour: video.and_then(colour_of),
+    })
+}
+
+/// What ffprobe says about a video stream's colour, in the IR's vocabulary.
+///
+/// Takes one entry of the `streams` array from [`probe_raw`], so a caller
+/// holding the raw JSON can read the colour without re-probing — and a test can
+/// hand it a hand-built stream instead of a real file.
+///
+/// **All three or none.** A stream that declares a matrix but no range is not
+/// half-known, it is a stream whose container was written by something that
+/// filled in one field and left the others at their defaults — and reading it as
+/// BT.709 limited would be the compositor guessing at half a statement. So the
+/// first attribute that does not resolve returns `None` and the asset is left
+/// undeclared, which the plan reports as an assumption rather than as a probe.
+///
+/// ffprobe spells these as it does: `bt709`, `smpte170m`, `smpte240m`, `fcc`,
+/// `bt470bg`; ranges as `tv` / `pc`; chroma siting as `left` / `centre`.
+pub fn colour_of(stream: &Value) -> Option<SourceColour> {
+    let text = |key: &str| stream.get(key).and_then(Value::as_str);
+    let matrix = match text("color_space")? {
+        "bt709" => ColourMatrix::Bt709,
+        "smpte170m" | "bt470bg" | "smpte170b" => ColourMatrix::Bt601,
+        "smpte240m" | "fcc" => ColourMatrix::Smpte240,
+        _ => return None,
+    };
+    let range = match text("color_range")? {
+        "tv" => ColourRange::Limited,
+        "pc" => ColourRange::Full,
+        _ => return None,
+    };
+    let siting = match text("chroma_location")? {
+        "left" => Siting::Jpeg,
+        "centre" | "topleft" => Siting::Mpeg2,
+        _ => return None,
+    };
+    Some(SourceColour {
+        matrix,
+        range,
+        siting,
     })
 }
 

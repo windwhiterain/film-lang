@@ -19,7 +19,9 @@
 //! schema, derive the expected set, and compare the two. A field added without
 //! being listed then fails a test instead of escaping validation.
 
-use film_ir::{Asset, Clip, Film, Fps, Frame, MediaInfo, MediaKind, Rights, Track, TrackKind};
+use film_ir::{
+    Asset, Clip, Film, Fps, Frame, MediaInfo, MediaKind, Rights, SourceColour, Track, TrackKind,
+};
 use serde_json::Value;
 
 pub const FPS: Fps = Fps { num: 24, den: 1 };
@@ -41,11 +43,19 @@ pub fn asset(id: &str, seconds: f64) -> Asset {
             audio_channels: None,
             sample_rate: None,
             size_bytes: None,
+            colour: None,
         },
         rights: Some(Rights::default()),
         shots: Vec::new(),
         frames: None,
     }
+}
+
+/// An asset whose colour the document does declare.
+pub fn asset_with_colour(id: &str, colour: SourceColour) -> Asset {
+    let mut a = asset(id, 60.0);
+    a.media.colour = Some(colour);
+    a
 }
 
 /// A clip with nothing but a source range and a position.

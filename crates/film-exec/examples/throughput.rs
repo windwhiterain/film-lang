@@ -1416,6 +1416,7 @@ fn asset(path: &str, rate: Fps, w: u32, h: u32, frames: i64) -> Asset {
             audio_channels: None,
             sample_rate: None,
             size_bytes: None,
+            colour: None,
         },
         rights: None,
         shots: Vec::new(),

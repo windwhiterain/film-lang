@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use film_exec::ExecError;
-use film_ir::{Asset, Clip, Film, Fps, MediaInfo, MediaKind, Meta, Output, Track, TrackKind};
+use film_ir::{
+    Asset, Clip, Film, Fps, MediaInfo, MediaKind, Meta, Output, SourceColour, Track, TrackKind,
+};
 
 /// `target/debug/tmp`, which Cargo sets for integration tests.
 pub fn work_dir() -> PathBuf {
@@ -107,6 +109,13 @@ pub fn film_one_asset(
     film
 }
 
+/// The same film, with a second asset the caller has already coloured.
+pub fn film_with_coloured_asset(film: &mut Film, id: &str, colour: SourceColour) {
+    let mut extra = asset(id, &format!("{id}.mkv"), film.meta.fps, 160, 90);
+    extra.media.colour = Some(colour);
+    film.assets.push(extra);
+}
+
 pub fn asset(id: &str, path: &str, rate: Fps, width: u32, height: u32) -> Asset {
     Asset {
         id: id.to_string(),
@@ -124,6 +133,7 @@ pub fn asset(id: &str, path: &str, rate: Fps, width: u32, height: u32) -> Asset 
             audio_channels: None,
             sample_rate: None,
             size_bytes: None,
+            colour: None,
         },
         rights: None,
         shots: Vec::new(),

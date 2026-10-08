@@ -250,9 +250,14 @@ mod tests {
     /// notice, because there is no error to notice — which is why the only
     /// defence is that the version string is compared exactly, and why adding a
     /// field means adding a version.
+    /// `film-lang/4` added `media.colour`. The literal is written out rather
+    /// than compared against the constant it is meant to pin, because a test
+    /// that reads `assert_eq!(SCHEMA_VERSION, SCHEMA_VERSION)` passes through a
+    /// version bump with nothing changed — which is the one event this test
+    /// exists to notice.
     #[test]
     fn schema_states_its_version() {
-        assert_eq!(SCHEMA_VERSION, "film-lang/3");
+        assert_eq!(SCHEMA_VERSION, "film-lang/4");
     }
 
     /// The other half of the same claim: a document written for an older build is
@@ -262,7 +267,7 @@ mod tests {
     /// rendering it as something it did not ask for.
     #[test]
     fn a_document_from_an_older_build_is_refused_r_than_rendered() {
-        for older in ["film-lang/1", "film-lang/2"] {
+        for older in ["film-lang/1", "film-lang/2", "film-lang/3"] {
             let film = Film {
                 schema_version: older.to_string(),
                 ..Film::default()

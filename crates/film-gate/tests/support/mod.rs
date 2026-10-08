@@ -101,6 +101,7 @@ pub fn asset(id: &str, path: &str, width: u32, height: u32) -> Asset {
             audio_channels: None,
             sample_rate: None,
             size_bytes: None,
+            colour: None,
         },
         rights: None,
         shots: Vec::new(),
@@ -186,12 +187,8 @@ pub fn render_window(
     name: &str,
     range: std::ops::Range<film_ir::Frame>,
 ) -> PathBuf {
-    let plan = film_exec::Plan::compile_with(
-        film,
-        film_exec::plan::SourceColour::default(),
-        film_exec::Working::Linear,
-    )
-    .expect("the film compiles");
+    let plan = film_exec::Plan::compile_with(film, None, film_exec::Working::Linear)
+        .expect("the film compiles");
     let out = dir.join(name);
     film_exec::render::render_to_file(
         &plan,

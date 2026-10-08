@@ -27,25 +27,24 @@
 //! question nobody asked.
 
 use film_exec::Plan;
-use film_exec::plan::{Layer, SourceColour, SpeedSpec, Working};
+use film_exec::plan::{Layer, SpeedSpec, Working, describe_colour};
 use film_ir::{Film, Fps, Frame};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// Compile a film the way this CLI always compiles one.
 ///
-/// **The one place** the working space and the source-colour belief are chosen,
-/// so `--plan-only` cannot report a colour the render did not use. Both are
-/// SPEC §3's declarations rather than probes, and both are stated here because a
-/// plan that renders in linear light while its own JSON says something else is
-/// the failure SPEC §3 exists to prevent.
+/// **The one place** the working space is chosen, so `--plan-only` cannot report
+/// a working space the render did not use. It is SPEC §3's declaration rather
+/// than a probe, and it is stated here because a plan that renders in linear
+/// light while its own JSON says something else is the failure SPEC §3 exists to
+/// prevent.
+///
+/// The source colour is **not** chosen here: each asset carries its own, and
+/// `Plan::compile` reads it. That is the difference this CLI stopped making —
+/// it used to pass one belief for the whole film and print a note admitting it.
 pub fn compile(film: &Film) -> Result<Plan, film_exec::ExecError> {
-    Plan::compile_with(film, source_belief(), Working::Linear)
-}
-
-/// What every source is read as, until `film_ir::MediaInfo` carries its colour.
-pub fn source_belief() -> SourceColour {
-    SourceColour::DEFAULT
+    Plan::compile(film)
 }
 
 /// The whole resolved film, as one JSON object.
@@ -59,7 +58,7 @@ pub fn plan_json(film: &Film, plan: &Plan) -> Value {
         "total_frames": plan.total.0,
         "total_timecode": tc(plan.total, fps),
         "duration_secs": fps.frames_to_seconds(plan.total.0),
-        "colour": colour(plan.working),
+        "colour": colour(plan.working, plan),
         "output": output(film, plan),
         "layers": plan.layers.iter().map(|l| layer(l, fps)).collect::<Vec<_>>(),
         "joins": plan.joins().iter().map(|j| json!({
@@ -134,29 +133,36 @@ pub fn plan_summary(plan: &Plan) -> String {
     s
 }
 
-/// The colour the renderer is working in, and the one it is *assuming*.
+/// The colour the renderer is working in, and what each source is read as.
 ///
-/// The source half is an assumption and says so. `film_ir::MediaInfo` does not
-/// carry `matrix` / `range` / `primaries` / `transfer` yet, so every source is
-/// read as [`source_belief`]; a full-range source read as limited loses contrast
-/// in the shadows and an SD source read as BT.709 shifts saturated reds, and
-/// neither raises an error. Publishing the belief is the only way the mistake is
-/// visible before delivery rather than in the delivered file.
-fn colour(working: Working) -> Value {
-    let source = source_belief();
+/// **Per asset, not per film.** A document mixing an SD source with an HD one is
+/// ordinary, so a single "assumed" block was never able to describe a real plan;
+/// this reports what each layer was actually compiled with, and says `declared:
+/// false` for the ones the document left blank so the fallback is visible before
+/// delivery rather than in the delivered file.
+fn colour(working: Working, plan: &Plan) -> Value {
+    let mut sources: BTreeMap<&str, Value> = BTreeMap::new();
+    for layer in &plan.layers {
+        // One entry per asset, not per clip: forty clips off one SD source are
+        // one colour, and printing it forty times would bury the one that
+        // differs.
+        sources.entry(layer.asset_id.as_str()).or_insert_with(|| {
+            let declared = layer.colour_is_declared;
+            json!({
+                "read_as": describe_colour(&layer.colour),
+                "declared": declared,
+                "note": if declared {
+                    "as stated in the asset's media.colour"
+                } else {
+                    "the document declares no colour for this asset; read as \
+                     film_ir::SourceColour::DEFAULT"
+                },
+            })
+        });
+    }
     json!({
         "working_space": working.name(),
-        "source": {
-            "matrix": source.matrix_name(),
-            "range": source.range_name(),
-            "siting": match source.siting {
-                film_exec::plan::Siting::Mpeg2 => "mpeg2",
-                film_exec::plan::Siting::Jpeg => "jpeg",
-            },
-            "declared": false,
-            "note": "film_ir::MediaInfo carries no matrix/range/primaries/transfer yet, so \
-                     every source is read as film_exec::plan::SourceColour::DEFAULT",
-        },
+        "sources": sources,
         "output": { "matrix": "bt709", "range": "full" },
     })
 }

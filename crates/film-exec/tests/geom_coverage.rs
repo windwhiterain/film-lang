@@ -216,14 +216,20 @@ fn a_picture_smaller_than_its_canvas_is_centred_at_every_scale() {
             drawn.bbox
         );
 
+        // The **drawn** content, not `bbox`. The box is even-ized, and
+        // `numeric::even_pixel` never returns less than 2, so a content one pixel
+        // tall at scale 0.5 reports a box two pixels tall and the box's centre is
+        // not the content's. Symmetry above is the claim; this is the same claim
+        // stated as a position, and it is the one a caller can act on.
+        let content_centre = (*columns.first().expect("non-empty") as f32
+            + *columns.last().expect("non-empty") as f32
+            + 1.0)
+            / 2.0;
         assert_eq!(
-            (
-                drawn.bbox.x as f32 + drawn.bbox.w as f32 / 2.0,
-                drawn.bbox.y as f32 + drawn.bbox.h as f32 / 2.0
-            ),
-            (4.0, 2.0),
-            "at scale {scale}: the box's own centre must be the canvas centre, or \
-             'centred' is being asserted about a box that is not centred either"
+            content_centre, 4.0,
+            "at scale {scale}: the drawn content's centre is at {content_centre} on an \
+             8-wide canvas, so it is not centred (box {:?})",
+            drawn.bbox
         );
     }
 }

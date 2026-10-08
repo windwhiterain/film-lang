@@ -302,10 +302,45 @@ impl Transform {
         let bbox_height =
             numeric::even_pixel((abs_sin * scaled_width + abs_cos * scaled_height) as f64);
 
-        // The box is centred on the canvas. The odd pixel goes right and down,
-        // which integer division gives for free and a float would have to be told.
-        let left = centred_offset(canvas.0, bbox_width) + self.pan.x.round() as i32;
-        let top = centred_offset(canvas.1, bbox_height) + self.pan.y.round() as i32;
+        // Where the **pivot's image** sits on the canvas: the canvas centre, plus
+        // the pan. This is the one fixed point of the transform, and it is
+        // continuous so a fractional pan survives into the mapping.
+        let centre = Point {
+            x: canvas.0 as f32 / 2.0 + self.pan.x,
+            y: canvas.1 as f32 / 2.0 + self.pan.y,
+        };
+
+        // The box follows the content, and the content follows the pivot. A
+        // **named** pivot is an instruction about placement: naming the origin
+        // and scaling 2x means the origin holds still and the picture grows away
+        // from the canvas centre, so the box has to move off centre with it.
+        //
+        // The box cannot stay centred in that case. It used to, and that was the
+        // second half of the bug: the mapping put a 400-wide picture at
+        // `200..1000` while `bbox` reported `-200..600`, and because `region` is
+        // derived from the box the draw loop stopped at 600 — a named pivot
+        // silently cropped 40% of the picture off the right.
+        //
+        // For a **rotation** the box is the rotated rectangle and its centre is
+        // the content's own centre, so the fixed point is the box centre and the
+        // two rules coincide. That is the one case where a rotation is allowed to
+        // ignore the pivot, and it is what `numeric::Finish` already encodes.
+        //
+        // With the default pivot — the content's own centre — the offset below is
+        // half the scaled size, so `left` is `centred_offset` and the picture is
+        // centred. **Centring is what you get for not saying otherwise, not a
+        // rule that overrides what you did say.**
+        let (left, top) = if abs_sin == 0.0 && abs_cos == 1.0 {
+            (
+                (centre.x - self.pivot.x * scale.x).round() as i32,
+                (centre.y - self.pivot.y * scale.y).round() as i32,
+            )
+        } else {
+            (
+                centred_offset(canvas.0, bbox_width) + self.pan.x.round() as i32,
+                centred_offset(canvas.1, bbox_height) + self.pan.y.round() as i32,
+            )
+        };
         let bbox = Rect {
             x: left,
             y: top,
@@ -320,14 +355,9 @@ impl Transform {
         // pixel that is then rejected, never produce one that is not there.
         let region = grow(intersect(bbox, canvas_rect(canvas))?, 1);
 
-        // The mapping's anchor: the box's centre, plus the fraction the box's
-        // rounding of the pan threw away. Centring is the decision; carrying the
-        // fraction is what stops that decision costing every sub-pixel pan.
-        let centre = Point {
-            x: left as f32 + bbox_width as f32 / 2.0 + (self.pan.x - self.pan.x.round()),
-            y: top as f32 + bbox_height as f32 / 2.0 + (self.pan.y - self.pan.y.round()),
-        };
-
+        // The mapping's anchor: the pivot's image. Computed above from the canvas
+        // rather than from the box, because the box is an integer rectangle and a
+        // half-pixel pan puts the content between two columns.
         Some(Placement {
             source,
             bbox,

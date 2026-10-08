@@ -347,9 +347,33 @@ preview.rs  预览四形态
 已加 `crates/film-exec/tests/geom_coverage.rs`,只钉无争议的部分:`region`
 确实包住被写入的像素、计数与 run 一致、控制组(画面等于画布)仍等于它的 box。
 
-**待裁决**:小于画布的画面应当居中(`bbox` 模型,符合 `Finish`,也符合所有 NLE
-的 letterbox 行为),还是以 pivot 为锚(`preimage` 模型)?若选前者,缩放 ≠ 1 时
-pivot 的像需要锚在 box 中心,而不是像现在这样与它差 `(1 - s) * pivot`。
+**裁决与落地(已裁决:居中)**:采纳 `bbox` 模型。落地的形态不是「把 pivot 的像
+锚到 box 中心」——那版只在默认 pivot 下满足裁决,且对具名 pivot 会把 400 宽画面放到
+`200..1000` 而 box 仍报 `-200..600`,`region` 由 box 导出,画循环在第 600 列停止,
+**静默裁掉右侧 40%**。最终形态是:**pivot 是变换的不动点,钉在画布中心加 pan;
+box 由内容反推**。
+
+```
+left = round(centre.x - pivot.x * scale.x)                   // 缩放,无旋转
+left = centred_offset(canvas.0, bbox_width) + round(pan.x)   // 旋转
+```
+
+默认 pivot(内容自身中心)给出 `centred_offset`,于是画面居中——**居中是「没特别说」
+的结果,不是压过你所说之人的规则**;具名 pivot 则移动内容,且 box 跟着移动。
+
+`centre` 是字段而非从 `bbox` 反算:box 是整数矩形,锚在它上面会把每个 pan 量化到整
+输出像素,`a_half_pixel_pan_lands_between_two_pixels` 从 0.0625 掉到 0.0。
+
+**落地时挖出的两个真缺陷**(不在原表里):
+
+| 缺陷 | 强制它的测试 |
+|---|---|
+| `Sampler` 用窗口宽当平面行步长,而平面按**整幅画面**分配与填充 → 窗口窄于画面时每个采样都读错行。`sample` 与 `sample_rgb` 各有一份拷贝,双线性快路径与通用路径因此长期不一致 | `a_crop_window_is_the_first_thing_that_happens`;提取成唯一的 `Sampler::row` |
+| `the_composition_order_is_crop_then_rotate` 的 fixture 点亮了 `(0,1)` 而注释写 `(3,1)`(`4 * 3` 在 4 宽画面上是第 1 行首像素)。它与上面的步长缺陷**互相掩盖**:步长错让 `(1,1)` 读错行而漏掉第二个亮点,fixture 错让断言两种写法都过 | 同上,改用按坐标点亮的 `light()` 后,正确代码 + 正确 fixture 得 `[(0,1)]`,即测试一直断言的值 |
+
+`bbox` 与覆盖掩码在任何缩放下都**不可互换**:box 被 `even_pixel` 偶数化(6×3 内容报
+6×2),且是整数的(半像素 pan 让内容落在两列之间)。每个缩放都成立的不变量是**对称性**,
+不是「掩码 == box」。
 
 ### 8.5 仍未修(必须带走)
 
@@ -359,6 +383,7 @@ pivot 的像需要锚在 box 中心,而不是像现在这样与它差 `(1 - s) *
 | `numeric::atempo_stages` 在 `speed <= 0` 不终止 | E029 已要求 `speed_curve` 每键 > 0,validate 后不可达;但它现在是 `film-exec` 的公开 API |
 | libass 无视字幕主色的 alpha 字节(`#FFFFFF00` == `#FFFFFFFF`) | libass 行为,绕它就得让字幕对自己的样式撒谎;已报告,见 ADR 0005 |
 | `look draft` 标 `"gateable": false` 但无人强制 | `gate` 是独立调用,两者之间无状态传递;做跨调用状态是更大的设计问题,不在本轮 |
+| `Transform::place` 里「窗口不含任何像素则返回 `None`」的零尺寸早退无测试 | 变异验证发现:跳过它,30 条测试无一变红。但它当前**不可达**——`numeric::even_pixel` 最小返回 2,窗口宽高不会为 0。属于未测而非测错 |
 
 ### 8.6 SPEC 自身的一条已作废条目
 

@@ -413,7 +413,7 @@ impl Transform {
     /// to report rather than a placement of zero size.
     pub fn resolve(&self, picture: (u32, u32), canvas: (u32, u32)) -> Option<Draw> {
         self.place(picture, canvas).map(|placement| {
-            let sampler = Sampler::new(&placement);
+            let sampler = Sampler::new(&placement, picture);
             Draw { placement, sampler }
         })
     }
@@ -1403,7 +1403,25 @@ fn trig(degrees: f32) -> (f32, f32) {
 ///   averages what exists, again rather than re-deciding an edge policy.
 #[derive(Debug, Clone, Copy)]
 struct Sampler {
+    /// The window's own size, and the domain every clamp, floor and weight in
+    /// this file works in. `preimage` returns window-relative coordinates, so
+    /// this is what the arithmetic is about.
     size: (u32, u32),
+    /// **The plane's row stride, which is the picture's width and not the
+    /// window's.** `prepare_planes` sizes the planes for the whole picture and
+    /// `transpose_rows` fills the whole picture, so a window narrower than its
+    /// picture is a *slice* of a wider buffer, not a buffer of its own.
+    ///
+    /// Striding by `size.0` instead reads the wrong row for every sample of
+    /// every cropped clip — and it is invisible whenever the window is the whole
+    /// picture, because then the two widths are the same number. The one
+    /// geometry fixture with a narrower window passed for a reason that had
+    /// nothing to do with correctness: its scale was 2 and its picture was twice
+    /// its window, so the stride error and the scale cancelled in the one
+    /// number the test read.
+    stride: usize,
+    /// Where the window sits inside the picture, added to every row's start.
+    origin: (usize, usize),
     half_x: f32,
     half_y: f32,
     kernel_x: Kernel,
@@ -1411,11 +1429,16 @@ struct Sampler {
 }
 
 impl Sampler {
-    /// Build a sampler for a placement's footprint and kernel choice.
-    fn new(placement: &Placement) -> Sampler {
+    /// Build a sampler for a placement's footprint, kernel choice and addressing.
+    fn new(placement: &Placement, picture: (u32, u32)) -> Sampler {
         let (half_x, half_y) = placement.footprint();
         Sampler {
             size: (placement.source.w, placement.source.h),
+            stride: picture.0 as usize,
+            origin: (
+                placement.source.x.max(0) as usize,
+                placement.source.y.max(0) as usize,
+            ),
             half_x,
             half_y,
             kernel_x: placement.kernel_x,
@@ -1423,12 +1446,27 @@ impl Sampler {
         }
     }
 
+    /// One row of the **window**, out of a plane that is the whole picture.
+    ///
+    /// The single place in this file that knows a plane may be wider than the
+    /// window. It exists as a method rather than a closure because `sample` and
+    /// `sample_rgb` both need it, and they had each grown their own copy of the
+    /// arithmetic — which is how the stride was wrong in two places at once and
+    /// the bilinear fast path kept disagreeing with the general one.
+    fn row<'a>(&self, plane: &'a [f32], y: usize) -> &'a [f32] {
+        let start = (y + self.origin.1) * self.stride + self.origin.0;
+        &plane[start..start + self.size.0 as usize]
+    }
+
     fn sample(&self, plane: &[f32], ix: f32, iy: f32) -> f32 {
         let (width, height) = (self.size.0 as usize, self.size.1 as usize);
         if width == 0 || height == 0 {
             return 0.0;
         }
-        let row = |y: usize| &plane[y * width..(y + 1) * width];
+        // Window-relative row `y` is picture row `origin.1 + y`, starting at the
+        // window's own x. Every coordinate in here stays window-relative; only
+        // `row` knows the plane is bigger than the window.
+        let row = |y: usize| self.row(plane, y);
 
         if self.kernel_y == Kernel::Bilinear {
             let at = self.bilinear_position(ix, iy, width, height);
@@ -1489,7 +1527,7 @@ impl Sampler {
         }
         let at = self.bilinear_position(ix, iy, width, height);
         for (channel, plane) in planes.iter().enumerate() {
-            let row = |y: usize| &plane[y * width..(y + 1) * width];
+            let row = |y: usize| self.row(plane, y);
             let low_sample = self.fetch_bilinear(&at, row(at.low));
             out[channel] =
                 low_sample + (self.fetch_bilinear(&at, row(at.high)) - low_sample) * at.fraction;

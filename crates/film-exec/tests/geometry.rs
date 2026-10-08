@@ -47,6 +47,18 @@ fn red(picture: &[f32], width: u32, x: u32, y: u32) -> f32 {
     picture[((y as usize * width as usize) + x as usize) * 3]
 }
 
+/// Light one pixel's red channel, named by its coordinates.
+///
+/// The flat index of a pixel is `(y * width + x) * 3`, and writing that by hand
+/// is how this file once lit `(0, 1)` while the comment beside it said
+/// `(3, 1)`: on a four-wide picture `4 * 3` is the first pixel of the second
+/// row, not the last pixel of it. The mistake survived because the crop window
+/// in that test covered both pixels, so the assertion passed either way and the
+/// order it claimed to be testing went untested.
+fn light(picture: &mut [f32], width: u32, x: u32, y: u32) {
+    picture[((y as usize * width as usize) + x as usize) * 3] = 1.0;
+}
+
 /// Bar pattern: two 40-pixel bars, at x = 80 and x = 240, on a 400-wide picture.
 ///
 /// The spacing of 160 is the number `film_exec::numeric::Finish` carries a
@@ -347,12 +359,13 @@ fn the_scale_direction_is_the_one_that_was_asked_for() {
 /// exactly the canvas, so the result is a magnification of real source pixels
 /// with no resampling up outside the window and no refit.
 ///
-/// The bar at source 80..120 lands at `100 + 2 * (80 - 100) = 60`, doubled about
-/// the **window's** centre `(100, 50)`. The other order gives a different answer
-/// and not a subtly one: scaling about the *picture's* centre `(200, 100)` would
-/// put it at `200 + 2 * (80 - 200) = -40`, off the canvas entirely. So this is
-/// also the order test for a scale, and it is the one place the two orders
-/// disagree by more than a pixel.
+/// The bar at source 80..120 lands at canvas 160. Worked out: the window's centre
+/// `(100, 50)` is the pivot, and a pivot's image is pinned at the canvas centre
+/// `(200, 100)`, so source point 80 lands at `200 + 2 * (80 - 100)`. The other
+/// order gives a different answer and not a subtly one: scaling about the
+/// *picture's* centre `(200, 100)` would put it at `200 + 2 * (80 - 200) = -40`,
+/// off the canvas entirely. So this is also the order test for a scale, and it
+/// is the one place the two orders disagree by more than a pixel.
 #[test]
 fn a_crop_window_is_the_first_thing_that_happens() {
     let picture = bars(400, 200);
@@ -373,8 +386,8 @@ fn a_crop_window_is_the_first_thing_that_happens() {
     let after = bar_edges(&placed.rgb, 400, 50);
     assert_eq!(after.len(), 1, "only one bar is inside the window");
     assert_eq!(
-        after[0], 60,
-        "doubled about the window's centre, not 80 * 2"
+        after[0], 160,
+        "doubled about the window's centre, pinned at the canvas centre, not 80 * 2"
     );
 }
 
@@ -417,11 +430,12 @@ fn an_oblique_rotation_names_its_output_size_too() {
 /// **The corner is not painted.** The vacated corner shows what is beneath.
 ///
 /// Worked out for the 8x2 picture at 30 degrees: canvas pixel `(0, 7)` has point
-/// `(0.5, 7.5)`, the pivot is `(4, 1)`, so `dx = -3.5` and `dy = 6.5`; the
-/// pre-image is `(-2.78, 5.75)`, and the footprint's half-height is
-/// `(0.5 + 0.866) / 2 = 0.683`, so it spans `5.06 .. 6.42` vertically — entirely
-/// below a picture that ends at `y = 2`. There is no source there, so this pixel
-/// belongs to nobody and the layer must leave it alone.
+/// `(0.5, 7.5)`, and the pivot's image is the canvas centre `(4, 4)`, so
+/// `dx = -3.5` and `dy = 3.5`; the pre-image is `(-0.78, 2.28)`, and the
+/// footprint's half-width is `(0.866 + 0.5) / 2 = 0.683`, so it spans
+/// `-1.46 .. -0.10` horizontally — entirely left of a picture that starts at
+/// `x = 0`. There is no source there, so this pixel belongs to nobody and the
+/// layer must leave it alone.
 #[test]
 fn a_rotations_vacated_corner_is_left_uncovered() {
     let mut transform = Transform::identity((8, 2));
@@ -440,13 +454,14 @@ fn a_rotations_vacated_corner_is_left_uncovered() {
         !covers(&placed, 8, 0, 7),
         "the bottom-left corner of the box is vacated"
     );
-    // The picture's own centre, which is the pivot, and is therefore where the
-    // picture certainly is: point (4.5, 1.5) is `(0.5, 0.5)` from the pivot, whose
-    // pre-image `(4.18, 1.68)` has a footprint spanning `1.00 .. 2.37` vertically
-    // inside a picture that ends at `y = 2`.
+    // Where the pivot's image is, which is the canvas centre `(4, 4)` and is
+    // therefore the one pixel the picture is certainly in: canvas point
+    // `(4.5, 4.5)` is `(0.5, 0.5)` from that centre, whose pre-image
+    // `(4.18, 1.68)` has a footprint spanning `1.00 .. 2.37` vertically inside a
+    // picture that ends at `y = 2`.
     assert!(
-        covers(&placed, 8, 4, 1),
-        "the picture's centre, which is the pivot, is not there"
+        covers(&placed, 8, 4, 4),
+        "the pivot's image, which is the canvas centre, is not there"
     );
 }
 
@@ -479,7 +494,15 @@ fn a_rotation_composites_over_what_is_beneath_it() {
         0.75,
         "the vacated corner still shows the layer below"
     );
-    assert_ne!(canvas[3 * 8 * 3], 0.75, "and the picture is not a no-op");
+    // Inside the box, not merely inside the canvas: row 0 of an 8x8 canvas is
+    // above the 8x6 box entirely, so sampling there would have asserted "not
+    // painted" while claiming to assert "painted". Pixel (4, 4) is the pivot's
+    // image and is covered, so it must carry the picture's value.
+    assert!(
+        (canvas[(4 * 8 + 4) * 3] - 0.75).abs() > 0.01,
+        "and inside the box the picture is not a no-op: {}",
+        canvas[(4 * 8 + 4) * 3]
+    );
 }
 
 /// The rotation's direction and its pivot, from a single corner pixel.
@@ -487,15 +510,21 @@ fn a_rotation_composites_over_what_is_beneath_it() {
 /// A picture with one lit pixel at its top-left, rotated 90 degrees
 /// counter-clockwise **on screen**: the top-left corner moves to the bottom-left.
 /// Worked out: the source point `(0.5, 0.5)` is `(-1.5, -0.5)` from the pivot
-/// `(2, 1)`, and `R(90) * (-1.5, -0.5) = (-0.5, 1.5)`, so it lands at `(1.5, 2.5)`:
-/// pixel `(1, 2)` of a 2x4 box at `(1, 0)` — the bottom-left of the box. A
-/// clockwise rotation would put it at the top-right, and a pivot at the origin
-/// would put it outside the box entirely, so one test pins the sign, the pivot and
-/// the box.
+/// `(2, 1)`, and `R(90) * (-1.5, -0.5) = (-0.5, 1.5)`. The pivot's **image** is
+/// the canvas centre `(2, 2)` — not the pivot's own coordinate — so it lands at
+/// `(1.5, 3.5)`: pixel `(1, 3)` of a 2x4 box at `(1, 0)`, the bottom-left of the
+/// box. A clockwise rotation would put it at the top-right, and a pivot at the
+/// origin would put it outside the box entirely, so one test pins the sign, the
+/// pivot and the box. The one-row shift from `(1, 2)` is the centring rule: a
+/// 4x2 picture's centre is `(2, 1)`, which is not the centre of a 4x4 canvas.
+///
+/// Pixel `(1, 2)` reads `0.5` and is excluded by the threshold above, and that is
+/// the half-covered boundary rather than a second lit pixel: its footprint is a
+/// quarter of the way into the source and half of the way out of it.
 #[test]
 fn a_rotation_turns_counter_clockwise_about_the_pivot() {
     let mut picture = vec![0.0f32; 4 * 2 * 3];
-    picture[0] = 1.0; // source (0, 0)
+    light(&mut picture, 4, 0, 0);
     let mut transform = Transform::identity((4, 2));
     transform.rotate = 90.0;
 
@@ -506,7 +535,7 @@ fn a_rotation_turns_counter_clockwise_about_the_pivot() {
         .flat_map(|y| (0..4u32).map(move |x| (x, y)))
         .filter(|(x, y)| covers(&placed, 4, *x, *y) && red(&placed.rgb, 4, *x, *y) > 0.5)
         .collect();
-    assert_eq!(lit, vec![(1, 2)], "one lit pixel, bottom-left of the box");
+    assert_eq!(lit, vec![(1, 3)], "one lit pixel, bottom-left of the box");
 }
 
 // ===========================================================================
@@ -518,20 +547,22 @@ fn a_rotation_turns_counter_clockwise_about_the_pivot() {
 ///
 /// A 4x2 picture lit at its top-left `(0, 0)` and bottom-right `(3, 1)`. Crop the
 /// top-left 2x2, which keeps the first lit pixel, then rotate that 2x2 by 90
-/// degrees: the crop's pivot is `(1, 1)`, the pixel is at `(-0.5, -0.5)` from it,
-/// and `R(90) * (-0.5, -0.5) = (-0.5, 0.5)`, so it lands at `(0.5, 1.5)` — pixel
+/// degrees: the crop's pivot is `(1, 1)`, the pivot's image is the canvas centre
+/// `(1, 1)`, the pixel is at `(-0.5, -0.5)` from it, and
+/// `R(90) * (-0.5, -0.5) = (-0.5, 0.5)`, so it lands at `(0.5, 1.5)` — pixel
 /// `(0, 1)`, the bottom-left of a 2x2 box.
 ///
 /// The other order gives the opposite answer. Rotate the 4x2 by 90 first, which is
-/// a 2x4 box, and the two lit pixels land at `(2, 0)` and `(1, 3)`; the top-left
-/// 2x2 of that box contains **neither**. So "is there a lit pixel in the result" is
-/// the difference between the two orders, and this is the geometry equivalent of
-/// the defect this phase also fixes: two paths, one document, two pictures.
+/// a 2x4 box, and the two lit pixels land at `(0, 2)` and `(1, -1)` — one below
+/// the canvas and one above it, so the same 2x2 result is **entirely dark**. So
+/// "is there a lit pixel in the result" is the difference between the two orders,
+/// and this is the geometry equivalent of the defect this phase also fixes: two
+/// paths, one document, two pictures.
 #[test]
 fn the_composition_order_is_crop_then_rotate() {
     let mut picture = vec![0.0f32; 4 * 2 * 3];
-    picture[0] = 1.0; // source (0, 0)
-    picture[4 * 3] = 1.0; // source (3, 1)
+    light(&mut picture, 4, 0, 0);
+    light(&mut picture, 4, 3, 1);
 
     let mut transform = Transform::identity((4, 2));
     // The pivot is declared, so declaring a window does not move it. The
@@ -568,20 +599,58 @@ fn the_composition_order_is_crop_then_rotate() {
 }
 
 /// The pivot is declared, not defaulted where it is used: a transform that names
-/// one uses it. Scaling about the origin rather than the centre moves the picture
-/// by `(1 - s) * centre`, which for 2.0 on a 400-wide picture is 400 pixels.
+/// one uses it.
+///
+/// The claim is a **displacement**, so it is asserted as one. The pivot's image
+/// is always the canvas centre `200`, so a source point `x` lands at
+/// `200 + 2 * (x - pivot.x)`. Naming the origin gives `200 + 2 * 80 = 360`; the
+/// default pivot, the picture's own centre `200`, gives
+/// `200 + 2 * (80 - 200) = -40`, off the canvas. The two mappings differ by
+/// `scale * centre = 2 * 200 = 400` pixels for **every** source point, and that
+/// constant displacement is the whole content of "the named pivot is the one
+/// used" — it is why one of the two answers cannot be derived from the other.
 #[test]
 fn a_named_pivot_is_the_pivot_that_is_used() {
     let picture = bars(400, 200);
-    let mut transform = Transform::identity((400, 200));
-    transform.scale = ScaleFactor { x: 2.0, y: 2.0 };
-    transform.pivot = Pivot { x: 0.0, y: 0.0 };
 
-    let mut placed = Placed::new((400, 200));
-    let drawn = transform.draw(&mut placed, &picture, (400, 200));
-    assert_eq!(drawn.bbox.x, -200, "centred_offset(400, 800)");
-    let after = bar_edges(&placed.rgb, 400, 100);
-    assert_eq!(after[0], 160, "bar 1 at 80 doubled about the origin");
+    let mut named = Transform::identity((400, 200));
+    named.scale = ScaleFactor { x: 2.0, y: 2.0 };
+    named.pivot = Pivot { x: 0.0, y: 0.0 };
+    let named_placement = named.place((400, 200), (400, 200)).expect("a placement");
+    let mut named_placed = Placed::new((400, 200));
+    named.draw(&mut named_placed, &picture, (400, 200));
+    let named_edge = bar_edges(&named_placed.rgb, 400, 100);
+
+    let mut centred = Transform::identity((400, 200));
+    centred.scale = ScaleFactor { x: 2.0, y: 2.0 };
+    let centred_placement = centred.place((400, 200), (400, 200)).expect("a placement");
+    let mut centred_placed = Placed::new((400, 200));
+    centred.draw(&mut centred_placed, &picture, (400, 200));
+    let centred_edge = bar_edges(&centred_placed.rgb, 400, 100);
+
+    assert_eq!(
+        named_placement.bbox.x, 200,
+        "the origin's image is the canvas centre, and the box grows right from it"
+    );
+    assert_eq!(
+        named_edge,
+        vec![360],
+        "bar 1 at source 80 lands at 200 + 2 * 80; the other bar leaves the canvas"
+    );
+    assert_eq!(
+        centred_placement.bbox.x, -200,
+        "the default pivot centres the box instead, so it starts left of the canvas"
+    );
+    assert_eq!(
+        centred_edge,
+        vec![0, 280],
+        "bar 1 is clipped to column 0 and bar 2 is at 200 + 2 * (240 - 200)"
+    );
+    assert_eq!(
+        named_placement.bbox.x - centred_placement.bbox.x,
+        400,
+        "and the two placements differ by scale * centre, for every source point"
+    );
 }
 
 // ===========================================================================

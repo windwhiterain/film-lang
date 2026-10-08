@@ -1,9 +1,10 @@
 # Handoff: centring a picture smaller than its canvas
 
 **Branch** `feat/centre-small`, worktree `C:/resource/film-lang/.worktrees/centre`.
-**Not merged, and must not be merged as it stands.** Main is green at 602. Five
-tests in `crates/film-exec/tests/geometry.rs` are red, and the model below is the
-right one but only half-validated. Read all of this before changing anything.
+**Not merged, and must not be merged as it stands.** The model below is settled and
+`geometry.rs` is 23/23, but the mutation checks have not been run, so nothing here
+has been shown to *pin* rather than merely to agree. Read all of this before
+changing anything.
 
 ## The decision
 
@@ -75,42 +76,82 @@ whole output pixels and `a_half_pixel_pan_lands_between_two_pixels` went from
 `a_half_pixel_pan_lands_between_two_pixels` and `the_edge_clamps_rather_than_wrapping`
 pass again.
 
-## What is left — five red tests, each needing re-derivation
+## Re-derived: the five tests, and one bug the tests were hiding
 
-Do not paste the new numbers in. Each states a real property about the old
-anchor; re-derive what it *means* under the model above, and where the old
-expectation encoded the old model, say so in the test's own message.
+All five are now re-derived and `crates/film-exec/tests/geometry.rs` is 23/23.
+What each turned out to mean, and the one that was not what its comment said:
 
-1. `a_named_pivot_is_the_pivot_that_is_used` (`geometry.rs:582`) — `drawn.bbox.x`
-   is now **200**, was −200. **This one is nearly done and the fix makes the test
-   stronger.** The test's claim is that naming the origin moves the picture by
-   `(1 - s) * centre` = 400 pixels for 2.0 on a 400-wide picture. Under the model:
-   centred pivot gives `200 - 200*2 = -200`; named origin gives `200 - 0 = 200`.
-   Assert **both** and their 400-pixel difference — the old assertion pinned one
-   model's answer and the difference is the actual claim.
+1. **`a_named_pivot_is_the_pivot_that_is_used`** — the claim was always a
+   *displacement*, and it is now asserted as one: both placements are built, and
+   the test asserts their box origins differ by `scale * centre = 400`. Naming
+   the origin puts the bar at 360; the default pivot puts it at −40, off the
+   canvas. Asserting one model's absolute answer was the weaker test all along.
 
-2. `a_crop_window_is_the_first_thing_that_happens` (`:375`) — bar edge is now
-   **80**, was 60, and 80 is the *source* position, which does not match the
-   derived `centre.x + 2 * (80 - 100) = 160`. **Work this one out from the `bars`
-   fixture before changing anything** — either the fixture's bars are not where
-   the test's comment says, or `bar_edges` reads a different row than the comment
-   implies, and the expected value cannot be derived until that is settled.
+2. **`a_crop_window_is_the_first_thing_that_happens`** — the handoff recorded the
+   edge at **80** and flagged it as not matching `centre.x + 2 * (80 - 100) = 160`.
+   The closed form was right and the handoff's number was stale: it had been read
+   before the stride fix. It is 160, and `preimage(160.5, 50.5) = (80.25, 25.25)`
+   confirms the pixel reads the source bar it is supposed to.
 
-3. `a_rotation_turns_counter_clockwise_about_the_pivot` (`:509`) — got
-   `[(1, 3)]`, want `[(1, 2)]`: one column wider. The test's prose says *bottom-left
-   of the box* while the old expectation was the middle-left; that mismatch was
-   there before this branch and resolving it is part of the job.
+3. **`a_rotation_turns_counter_clockwise_about_the_pivot`** — `[(1, 3)]`, and the
+   old `[(1, 2)]` was one row short because the pivot's *image* is the canvas
+   centre `(2, 2)`, not the pivot's own coordinate `(2, 1)`. The prose's "bottom-left
+   of the box" was right all along and the old expectation contradicted it; the
+   expectation is what moved. Pixel `(1, 2)` reads 0.5 — the half-covered boundary,
+   excluded by the existing `> 0.5` threshold.
 
-4. `a_rotations_vacated_corner_is_left_uncovered` (`:447`) — "the picture's
-   centre, which is the pivot, is not there". Under centring a rotated layer's
-   centre **is** covered, which is correct; the old assertion encoded the
-   corner-painting behaviour. The test's real claim is that the *vacated corner*
-   is uncovered — re-point it there and make sure the corner it names is the one
-   that rotation actually vacates for its angle.
+4. **`a_rotations_vacated_corner_is_left_uncovered`** — the corner assertion was
+   right; the *second* one was sampling the wrong pixel. It asked for coverage at
+   `(4, 1)`, which was the pivot's **source** centre, and under this model the
+   pivot's image is the canvas centre `(4, 4)`. Re-pointed there. Re-derived in the
+   comment: `(0, 7)` misses because its footprint spans `−1.46 .. −0.10`
+   horizontally, off the left of the picture — not below it, which is what the old
+   arithmetic said.
 
-5. `a_rotation_composites_over_what_is_beneath_it` (`:482`) — `assert_ne!` failing
-   with `left: 0.75, right: 0.75`: two **different** quantities that happened to
-   be equal. Identify which two and assert the one the test means.
+5. **`a_rotation_composites_over_what_is_beneath_it`** — `canvas[3 * 8 * 3]` is
+   pixel `(3, 0)`, and row 0 of an 8x8 canvas is **outside** the 8x6 box entirely.
+   The assertion was reading an unpainted pixel while claiming to assert "painted".
+   Re-pointed to `(4, 4)`, inside the box and covered.
+
+### The bug the stride fix exposed
+
+`the_composition_order_is_crop_then_rotate` lit two pixels with `picture[0]` and
+`picture[4 * 3]`, commenting them as source `(0, 0)` and `(3, 1)`. On a **four-wide**
+picture `4 * 3` is the first pixel of row 1 — source `(0, 1)`, not `(3, 1)`. Fixed
+with a `light(picture, width, x, y)` helper that takes coordinates.
+
+The precise consequence, measured rather than assumed: on the **corrected** code the
+old fixture yields `lit = [(0, 1), (1, 1)]` against the test's own expectation
+`[(0, 1)]`, so it did not satisfy the test it was written for. It passed before the
+stride fix only because `(1, 1)` read the wrong row of the plane and so missed the
+second lit pixel. In other words the fixture error and the stride error had been
+cancelling: **each was hiding the other**, and fixing the stride is what exposed it.
+The corrected fixture passes on the corrected code with the value the test always
+asserted.
+
+Counterfactual, re-derived: rotate-first puts the lit pixels at `(0, 2)` and `(1, −1)`,
+one below and one above a 2x2 canvas, so that result is entirely dark. That is a
+stronger claim than the old "the top-left 2x2 contains neither", which did not say
+what the other order *produced*.
+
+## Mutation results — what each check actually proves
+
+Six mutations, applied and reverted one at a time. What each one pins:
+
+| Mutation | Caught by | Untouched |
+|---|---|---|
+| `left`/`top` always centred (the abandoned model) | `a_named_pivot_is_the_pivot_that_is_used` | `geom_coverage` 7 green |
+| `left`/`top` always pivot-anchored, rotation included | `a_rotation_names_its_output_size`, `an_oblique_…` | rest green |
+| `preimage` anchored on `pivot` instead of `centre` | 3 of `geom_coverage`'s centring tests | rest green |
+| `Sampler::row` stride = window width (the pre-fix bug) | `a_crop_window_is_the_first_thing_that_happens` | rest green |
+| `source` ignores `self.window` (crop dropped) | `a_window_outside_the_picture_draws_nothing`, `the_composition_order_is_crop_then_rotate` | rest green |
+| skip the zero-size early return | **nothing** — no test covers it | — |
+
+The last row is a real gap, not a mutation worth chasing: `place` returns `None` for a
+window holding nothing, and the guard that decides it has no test of its own. It is
+reachable only through a window of zero size, which `numeric::even_pixel` never
+returns, so it is currently unreachable rather than untested-and-wrong. Recorded in
+SPEC §8.5.
 
 ## The trap, restated
 

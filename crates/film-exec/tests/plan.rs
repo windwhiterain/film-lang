@@ -14,7 +14,7 @@ mod support;
 
 use film_exec::{ExecError, Plan};
 use film_ir::{Clip, Frame, TrackKind, Transition};
-use support::{clip, film_one_asset, fps, track};
+use support::{clip, film_one_asset, fps, track, track_ordered};
 
 fn fps24() -> film_ir::Fps {
     fps("24")
@@ -25,6 +25,12 @@ fn z_order_is_track_order_not_the_first_video_track() {
     // Three tracks, three clips, all at frame 0. The old renderer took the track
     // with the most clips and rendered that one; this must keep all three, painted
     // in declared order.
+    //
+    // The `zs` below are [0, 1, 2] both before and after `order` existed, and
+    // that is the point: the fixture states the same stack and gets the same
+    // numbers out. What the new assertion is *for* is the reason - `ir_surface`
+    // is where the stack is deliberately written out of order to show that `z`
+    // comes from the declaration and not from the file.
     let film = film_one_asset(
         "z",
         fps24(),
@@ -33,9 +39,19 @@ fn z_order_is_track_order_not_the_first_video_track() {
         "src.mkv",
         fps24(),
         vec![
-            track("V1", TrackKind::Video, vec![clip("bottom", "a", 0, 24, 0)]),
-            track("V2", TrackKind::Video, vec![clip("middle", "a", 0, 24, 0)]),
-            track("V3", TrackKind::Video, vec![clip("top", "a", 0, 24, 0)]),
+            track_ordered(
+                "V1",
+                TrackKind::Video,
+                0,
+                vec![clip("bottom", "a", 0, 24, 0)],
+            ),
+            track_ordered(
+                "V2",
+                TrackKind::Video,
+                1,
+                vec![clip("middle", "a", 0, 24, 0)],
+            ),
+            track_ordered("V3", TrackKind::Video, 2, vec![clip("top", "a", 0, 24, 0)]),
         ],
     );
     let plan = Plan::compile(&film).expect("a valid film");
@@ -351,8 +367,8 @@ fn a_muted_track_contributes_nothing() {
         "src.mkv",
         fps24(),
         vec![
-            track("V1", TrackKind::Video, vec![clip("c1", "a", 0, 24, 0)]),
-            track("V2", TrackKind::Video, vec![clip("c2", "a", 0, 96, 0)]),
+            track_ordered("V1", TrackKind::Video, 0, vec![clip("c1", "a", 0, 24, 0)]),
+            track_ordered("V2", TrackKind::Video, 1, vec![clip("c2", "a", 0, 96, 0)]),
         ],
     );
     film.tracks[1].muted = true;
@@ -423,12 +439,13 @@ fn the_total_is_the_furthest_point_any_layer_reaches() {
         "src.mkv",
         fps24(),
         vec![
-            track(
+            track_ordered(
                 "V1",
                 TrackKind::Video,
+                0,
                 vec![clip("c1", "a", 0, 24, 0), clip("c2", "a", 24, 48, 100)],
             ),
-            track("V2", TrackKind::Video, vec![clip("c3", "a", 0, 48, 10)]),
+            track_ordered("V2", TrackKind::Video, 1, vec![clip("c3", "a", 0, 48, 10)]),
         ],
     );
     let plan = Plan::compile(&film).expect("a valid film");

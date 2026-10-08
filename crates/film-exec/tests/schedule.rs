@@ -5,7 +5,7 @@ mod support;
 
 use film_exec::{Plan, Schedule};
 use film_ir::{Frame, TrackKind};
-use support::{clip, film_one_asset, fps, track};
+use support::{clip, film_one_asset, fps, track_ordered};
 
 fn plan_with(spans: &[(&str, i64, i64)], extra: &[(&str, i64, i64)]) -> Plan {
     // Two video tracks, so z-order is exercised as well as membership.
@@ -36,8 +36,8 @@ fn plan_with(spans: &[(&str, i64, i64)], extra: &[(&str, i64, i64)]) -> Plan {
         "src.mkv",
         fps("24"),
         vec![
-            track("V1", TrackKind::Video, lower),
-            track("V2", TrackKind::Video, upper),
+            track_ordered("V1", TrackKind::Video, 0, lower),
+            track_ordered("V2", TrackKind::Video, 1, upper),
         ],
     );
     Plan::compile(&film).expect("a valid film")

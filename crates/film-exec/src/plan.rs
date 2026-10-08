@@ -581,7 +581,7 @@ impl Plan {
         colour: SourceColour,
         working: Working,
     ) -> Result<Plan, ExecError> {
-        refuse_disagreeing_joins(film)?;
+        refuse_unrenderable(film)?;
 
         // O(1) asset lookup (SPEC §6). `Film::asset` is a linear scan, and a
         // plan that scanned the asset list once per clip would be O(clips ×
@@ -599,7 +599,7 @@ impl Plan {
         // both of its sides once the layer order is final.
         let mut declared: Vec<(usize, JoinKind, Frame)> = Vec::new();
 
-        for (track_index, track) in film.tracks.iter().enumerate() {
+        for track in &film.tracks {
             if track.muted {
                 continue;
             }
@@ -627,6 +627,17 @@ impl Plan {
                     continue;
                 }
             }
+
+            // The document's own stacking key, not this loop's index.
+            //
+            // It used to be `track_index`, which meant a track's place in the
+            // file decided what painted over what: reordering two tracks in the
+            // JSON changed the picture. `order` says it instead, and the
+            // `STACK_CODES` refusal above is what makes the difference visible -
+            // two video tracks both at 0 is a document that does not say which
+            // is in front, and neither the file order nor a silent tie-break is
+            // an answer an author could have meant.
+            let z = track.order as u32;
 
             // Placement order, not document order. Within a track the later clip
             // paints over the earlier one, and the schedule's live set is ordered
@@ -739,7 +750,7 @@ impl Plan {
                     index: layers.len(),
                     clip_id: clip.id.clone(),
                     track_id: track.id.clone(),
-                    z: track_index as u32,
+                    z,
                     asset_id: asset.id.clone(),
                     asset_path: asset.path.clone(),
                     asset_fps: asset.media.fps,
@@ -762,8 +773,14 @@ impl Plan {
                     },
                     join_in: None,
                     join_out: None,
-                    opacity: 1.0,
-                    blend: BlendMode::Normal,
+                    // The clip's own compositing, as the document stated it. The
+                    // `as f32` is the one narrowing in this file and it is safe
+                    // for the same reason E035 bounds the value: the validator
+                    // refuses anything outside `0..=1`, and an f64 opacity that
+                    // round-trips through f32 as a different number would be a
+                    // second answer to "how much of this layer".
+                    opacity: clip.opacity as f32,
+                    blend: clip.blend,
                     geometry,
                     grade,
                 });
@@ -961,17 +978,43 @@ fn audio_bed(
 /// it reaches a render, which is where the operator is told.
 const JOIN_CODES: [&str; 2] = ["E019", "E025"];
 
-fn refuse_disagreeing_joins(film: &Film) -> Result<(), ExecError> {
+/// A z-order two video tracks both claim, which leaves the stack undefined.
+const STACK_CODES: [&str; 1] = ["E034"];
+
+/// Refuse the documents the compositor cannot honour, in the order the plan
+/// needs them.
+///
+/// Both codes are statements about the *document* rather than about the compiled
+/// layers, and `film_ir` is the only place that can make them: re-deriving
+/// either here would be a second answer to the same question, and the two would
+/// eventually disagree. So this asks the validator and reads its codes.
+///
+/// One pass for both. `film_ir::validate` walks the whole document, and asking it
+/// once per rule would make the plan's cost a function of how many rules the
+/// plan happens to enforce - the wrong direction for SPEC §6.
+fn refuse_unrenderable(film: &Film) -> Result<(), ExecError> {
     let report = film_ir::validate(film);
+    let mut issues: Vec<String> = Vec::new();
+    for code in JOIN_CODES {
+        issues.extend(
+            report
+                .errors()
+                .filter(|i| i.code == code)
+                .map(|i| format!("{}: {}", i.code, i.message)),
+        );
+    }
+    if !issues.is_empty() {
+        return Err(ExecError::InvalidJoin { issues });
+    }
     let issues: Vec<String> = report
         .errors()
-        .filter(|i| JOIN_CODES.contains(&i.code.as_str()))
+        .filter(|i| STACK_CODES.contains(&i.code.as_str()))
         .map(|i| format!("{}: {}", i.code, i.message))
         .collect();
-    if issues.is_empty() {
-        return Ok(());
+    if !issues.is_empty() {
+        return Err(ExecError::SharedTrackOrder { issues });
     }
-    Err(ExecError::InvalidJoin { issues })
+    Ok(())
 }
 
 /// Point a declared join at both of its sides.

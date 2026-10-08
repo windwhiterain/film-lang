@@ -119,25 +119,55 @@ render(frames: Range<Frame>) -> impl Iterator<Item = Frame>
 
 ## 4. IR 形态
 
-**时间线优先 + 节点图逃生舱。** 现代 NLE 的做法(Premiere Lumetri / Resolve Fusion clip)。
+**时间线优先 + 有类型的节点逃生舱。** 现代 NLE 的做法(Premiere Lumetri / Resolve Fusion clip)。
 
 ```jsonc
 {
-  "tracks": [ { "kind": "video", "order": 0, "clips": [...] } ],
+  "tracks": [ { "id": "V1", "kind": "video", "order": 0, "clips": [...] } ],
   "clip": {
     "id": "c1", "asset": "a1", "src_in": 0, "src_out": 48, "at": 0,
-    "transform": { "matrix": [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], "pivot": [0.5, 0.5] },
-    "grade": { "exposure": { "at": 0, "value": 0.0 }, "temperature": 5500 },
     "opacity": 1.0,
-    "blend": "normal",
-    "graph": { /* 可选:逃生舱节点子图 */ }
+    "blend": "normal",                              // 15 种,见 blend.rs
+    "grade": {                                     // 可选,六个旋钮
+      "exposure":   { "value": 0.0 },              //   或 { "curve": {...} }
+      "temperature": { "value": 5500 }
+    },
+    "pivot": { "x": 0.5, "y": 0.5 },                // 可选,归一化
+    "filters": [ { "op": "motion", "x": {...}, "scale": {...} } ]
   }
 }
 ```
 
 - **时间线**是 agent 的创作契约,保留可审计的 diff(C2)。
-- **节点子图**是逃生舱,让表达力没有上限。
-- 轨道有显式 `order`,z序由它决定,不再是"选第一个视频轨"。
+- **`filters` 就是那个逃生舱**,而它是**封闭枚举**:`Filter` 的七个变体
+  (`crop` / `scale` / `rotate` / `motion` / `color_adjust` / `volume` / `audio_fade`)
+  是效果的全部词汇。没有接受任意 ffmpeg 滤镜字符串的口子——那会是一条
+  穿过 C2 的洞。表达力的上限来自 `motion` 的曲线与 `grade` 的六个旋钮,
+  不来自"什么都能塞"。
+- **轨道有显式 `order`**,z序由它决定,不再是"选第一个视频轨"。
+
+### 4.1 新增字段的裁决
+
+| 字段 | 形状 | 中性值 | 校验 |
+|---|---|---|---|
+| `Track.order` | `usize`,`#[serde(default)]` | `0` | **E034** 视频轨之间不可重复——重复的 z序是一份没说清自己意思的文档 |
+| `Clip.opacity` | `f64`,`#[serde(default = 1.0)]` | `1.0` | **E035** 必须在 `0..=1`。注意它与 join 权重是**两个**旋钮,后者相乘 |
+| `Clip.blend` | `film_ir::BlendMode` | `normal` | — |
+| `Clip.grade` | `Option<Grade>`,六个 `Knob`,每个 `{value \| curve}` | 缺省 | **E036** 同一旋钮不可同时给 value 和 curve;**E037** 不可与 `color_adjust` 滤镜重复命名同一参数;**E038** 色温必须在 CIE 日光轨迹范围内 |
+| `Clip.pivot` | `Option<Pivot>`,归一化 `{x, y}` | 窗口中心 | **E039** 声明了 pivot 却没有缩放或旋转,是错误不是静默空转 |
+
+**`BlendMode` 住在 `film-ir`。** 词汇属于线上格式,公式属于执行层:
+`separable()` 仍是同一文件里的同一批函数体,只是从固有方法变成了 trait 方法
+(外来类型上无法写固有 impl)。15 种混合模式的测试一行没动。
+
+**`Property` 没有上 IR。** 它带游标、带 interval、带 rewind 计数、字段
+`#[serde(skip)]`。那是执行状态,一份文档不该携带游标,JSON Schema 也不该描述它。
+IR 给出声明式的「常量或曲线」,由 `film-exec` 翻译成 `Property`。
+
+**`SCHEMA_VERSION` 是 `film-lang/3`。** 旧二进制读 `/3` 文档会静默忽略
+未知字段、渲出不同影片、退出码 0——所以这次升版是承重的,不是装饰。
+`crates/film-exec/tests/ir_surface.rs` 钉住了**改动前**的渲染摘要,
+好让「中性情形逐字节未变」这句话是被证明的而不是被声称的。
 
 ---
 
@@ -286,26 +316,51 @@ preview.rs  预览四形态
 | 静音判定逐床做而非对整条混音 | `tests/audio_mix.rs::the_silence_decision_is_over_the_whole_mix_and_not_over_each_bed` |
 | ASS 文档不声明画布 `PlayResX/Y`,libass 退回 384×288 | `tests/captions.rs::the_document_declares_the_canvas_as_its_play_resolution` |
 
-### 8.3 进行中
+### 8.3 已修:IR 写作面
 
-| 缺陷 | 状态 |
+| 缺陷 | 强制它的测试 |
 |---|---|
-| `film-lang gate` 收不到 `frame_origin`,`look draft` 用散文教 agent 手工加 | **已修**:`--frame-origin <n>`(只收整数帧),`look draft` 的 `note` 改为指名该标志并声明 finding 已含原点;`crates/film-cli/tests/gate_frame_origin.rs` |
-| BOM 开头的 IR 文件被 `project::load` 拒绝 | **已修**:四个读取点统一走一个只剥一个前导 `U+FEFF` 的 reader;因其他原因非法的文档仍被拒;`crates/film-cli/tests/document_bom.rs` |
-| IR 无法指名 `order` / `opacity` / `blend` / 曝光 / 色温 / pivot | 进行中,SPEC §4 的 jsonc 片段要变成真的 |
-| `Motion::curves()` 与类型脱节 → 属性逃过校验且 issue 无字段名 | 进行中,从生成的 schema 派生期望集,非手写清单 |
-| `Drawn::bbox` 与覆盖掩码不一致(bbox 说 16 像素,掩码写 12) | 进行中,`geom` 归属待定,谁对谁错要证明 |
+| `Track` 无 `order`,z序由数组位置推导 | `crates/film-ir/tests/authoring_surface.rs`;`crates/film-exec/tests/ir_surface.rs` 用**渲染摘要**证明交换两轨会交换合成结果,并反证「栈序不是按 track id 排的」 |
+| IR 无法指名 `opacity` / `blend` | 同上。执行侧 `plan::Layer` 本来就有这两个字段,IR 只是够不着 |
+| 曝光与色温无法由 JSON 指名(只有四个原始旋钮在 `color_adjust` 里) | `authoring_surface.rs`,含 E037(不可与 `color_adjust` 重复命名同一参数)与 E038(色温越界) |
+| 六个分级旋钮全部无法做动画 | `Knob = {value \| curve}`,与 `Clip.speed` 的标量+曲线先例同形 |
+| `transform` 无 pivot | E039:**声明了 pivot 却没有缩放或旋转是错误**,不是静默空转 |
+| `Motion::curves()` 与类型脱节 → 属性逃过校验且 issue 无字段名 | `crates/film-ir/tests/motion_curves.rs`,期望集**从生成的 schema 派生**而非手写;突变验证:从 `curves()` 删一条即变红,并报 `expected E028, got 0: no issues`——正是那个静默逃逸 |
+| 旧的 `plan` / `render` 命令删除后,新增轨道的 `order` 无处可依 | `track add` 追加在当前最高 `order` 之后,而不是 0 |
 
-### 8.4 仍未修(必须带走)
+### 8.4 未决:`Drawn::bbox` 与覆盖掩码
+
+退役 `film-render` 时发现,`film-exec` 侧确认了根因,证据记在
+`crates/film-exec/src/geom.rs` 的 `Placement::bbox` 文档上。
+
+**现象**:4×2 画面放进 8×4 画布、缩放 1.0,`bbox` 报 `{x:2, y:1, w:4, h:2}`(正确居中),
+而实际写入的掩码是 `rows 0..1 columns 1..3`,画面被画在**角上**。
+
+**根因**:`bbox` 把**缩放后的内容**在画布上居中,而 `Placement::preimage` 以
+**pivot** 为锚缩放,并把 pivot 自身的源坐标当作它的画布坐标。两者相差
+`(1 - s) * pivot`——在 `s = 1` 且画面等于画布时正好是 0,所以树里几乎每一个
+几何 fixture 都看不见它。`region` 上那一像素 halo 不是成因,它是有意的。
+
+**为什么没有顺手改掉**:两个模型的分歧不是笔误。`numeric::Finish` 说小于画布的
+画面应当居中(那是 bbox 模型),而 `tests/geometry.rs` 在同一批测试体里钉着
+另一个。改哪边都会移动五条**刻意推导**出来的期望值,并影响 push-in 配方。
+已加 `crates/film-exec/tests/geom_coverage.rs`,只钉无争议的部分:`region`
+确实包住被写入的像素、计数与 run 一致、控制组(画面等于画布)仍等于它的 box。
+
+**待裁决**:小于画布的画面应当居中(`bbox` 模型,符合 `Finish`,也符合所有 NLE
+的 letterbox 行为),还是以 pivot 为锚(`preimage` 模型)?若选前者,缩放 ≠ 1 时
+pivot 的像需要锚在 box 中心,而不是像现在这样与它差 `(1 - s) * pivot`。
+
+### 8.5 仍未修(必须带走)
 
 | 缺陷 | 为什么没修 |
 |---|---|
-| 素材色彩属性不在 IR,`SourceColour::DEFAULT` 是猜测 | 等 `film-ir` 让出写权;`Plan::compile_with` 已预留接口,落地是改一个调用点 |
+| 素材色彩属性不在 IR,`SourceColour::DEFAULT` 是猜测 | `Plan::compile_with` 已预留接口,落地是改一个调用点;`film-ir` 现已让出写权,是最后一项 |
 | `numeric::atempo_stages` 在 `speed <= 0` 不终止 | E029 已要求 `speed_curve` 每键 > 0,validate 后不可达;但它现在是 `film-exec` 的公开 API |
 | libass 无视字幕主色的 alpha 字节(`#FFFFFF00` == `#FFFFFFFF`) | libass 行为,绕它就得让字幕对自己的样式撒谎;已报告,见 ADR 0005 |
 | `look draft` 标 `"gateable": false` 但无人强制 | `gate` 是独立调用,两者之间无状态传递;做跨调用状态是更大的设计问题,不在本轮 |
 
-### 8.5 SPEC 自身的一条已作废条目
+### 8.6 SPEC 自身的一条已作废条目
 
 原表列了「`stage` 缺 `plan:`」。**该条不再成立**:CLI 重接时独立的 `plan` 与
 `render` 命令已被删除,`run --plan-only` 取代了前者。没有 `plan` 命令,就没有

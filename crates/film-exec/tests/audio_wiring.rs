@@ -517,7 +517,7 @@ fn a_mixdown_reaches_the_output_file_and_the_report_agrees_with_it() {
         samples_for_frames(120, fps24(), RATE),
         "120 frames of samples, not 120 frames of pictures"
     );
-    assert_eq!(has_audio_stream(&out), true, "the file carries audio");
+    assert!(has_audio_stream(&out), "the file carries audio");
 }
 
 // ------------------------------------------------------------- fixtures

@@ -14,7 +14,7 @@
 //! So the pinned property is not "these two codes have a field" but "every
 //! issue that carries a `field` uses the same bracket-index grammar".
 
-use film_ir::{Clip, Film, Fps, Frame, MediaInfo, MediaKind, Rights, Track, TrackKind};
+use film_ir::{BlendMode, Clip, Film, Fps, Frame, MediaInfo, MediaKind, Rights, Track, TrackKind};
 
 const FPS: Fps = Fps { num: 24, den: 1 };
 
@@ -27,6 +27,10 @@ fn clip(id: &str, at: i64, len: i64) -> Clip {
         at: Frame(at),
         speed: 1.0,
         speed_curve: None,
+        opacity: 1.0,
+        blend: BlendMode::Normal,
+        grade: None,
+        pivot: None,
         transition_in: None,
         filters: vec![],
         caption: None,
@@ -62,6 +66,7 @@ fn base() -> Film {
     f.tracks.push(Track {
         id: "V1".into(),
         kind: TrackKind::Video,
+        order: 0,
         muted: false,
         clips: vec![clip("c1", 0, 240), clip("c2", 240, 240)],
     });

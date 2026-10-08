@@ -272,10 +272,7 @@ fn bspline_at(keys: &[KeyValue], t: f64) -> f64 {
 
     // Clamped uniform knot vector, length n + p + 1, domain [0, n - p].
     let last_knot = (n - p) as f64;
-    let mut knots: Vec<f64> = Vec::with_capacity(n + p + 1);
-    for _ in 0..=p {
-        knots.push(0.0);
-    }
+    let mut knots: Vec<f64> = vec![0.0; p + 1];
     for j in (p + 1)..n {
         knots.push((j - p) as f64);
     }

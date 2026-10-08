@@ -71,6 +71,15 @@ use crate::ExecError;
 use crate::colour::Rgb;
 use crate::plan::{Layer, Working};
 
+/// The blend vocabulary, re-exported from the IR.
+///
+/// The *name* of a mode is a word an agent types, so it belongs with the rest of
+/// the wire vocabulary in `film_ir`, where the schema publishes it and the
+/// validator can check it. The fifteen formulas are execution and stay here. The
+/// type therefore lives in `film_ir` and this module adds the one thing a
+/// vocabulary cannot carry: what each mode *does*.
+pub use film_ir::BlendMode;
+
 /// How one layer is laid onto what is already there.
 ///
 /// The whole compositor, in two numbers. A layer with `alpha == 0` contributes
@@ -116,70 +125,37 @@ impl Default for Paint {
     }
 }
 
-/// A separable blend mode: per-channel, backdrop and source.
+/// What a blend mode *does*, as opposed to what it is called.
 ///
-/// **Separable** is the whole of the contract, and it is why
-/// [`darker_color`][Self::name] and `lighter_color` are not here: those compare
-/// whole colours, so they have no per-channel function and would need a second
-/// evaluation path. `film_ir` declares neither, so nothing is lost; if one is ever
-/// added it must be marked as non-separable rather than approximated by a channel
-/// that happens to look close.
+/// The enum lives in [`film_ir::BlendMode`] because a mode is a word an agent
+/// types and the schema has to publish it. The formulas are execution, and this
+/// trait is where they live: an inherent `impl` on a type from another crate is
+/// not expressible in Rust, so the behaviour is attached through a trait the
+/// vocabulary does not have to know about. Adding a sixteenth mode is a
+/// `film_ir::BlendMode::ALL` edit **and** a match arm here, and both are build
+/// errors until both are answered.
+///
+/// **Separable** is the whole of the contract, and it is why `darker_color` and
+/// `lighter_color` are not in the enum: those compare whole colours, so they have
+/// no per-channel function and would need a second evaluation path. If one is
+/// ever added it must be marked as non-separable rather than approximated by a
+/// channel that happens to look close.
 ///
 /// The formulas are the PDF and CSS compositing definitions, which is also what
 /// ffmpeg's `blend` filter implements — the reference here is the published
 /// specification rather than either implementation, and the tests state values
 /// derived from the definitions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BlendMode {
-    /// `B(cb, cs) = cs`. Also what a dissolve is: a layer arriving at weight `w`.
-    #[default]
-    Normal,
-    Multiply,
-    Screen,
-    Overlay,
-    Darken,
-    Lighten,
-    ColorDodge,
-    ColorBurn,
-    HardLight,
-    SoftLight,
-    Difference,
-    Exclusion,
-    /// Linear dodge, saturating at one.
-    Add,
-    /// Linear burn, saturating at zero.
-    Subtract,
-    Divide,
-}
-
-impl BlendMode {
-    pub fn name(self) -> &'static str {
-        match self {
-            BlendMode::Normal => "normal",
-            BlendMode::Multiply => "multiply",
-            BlendMode::Screen => "screen",
-            BlendMode::Overlay => "overlay",
-            BlendMode::Darken => "darken",
-            BlendMode::Lighten => "lighten",
-            BlendMode::ColorDodge => "color_dodge",
-            BlendMode::ColorBurn => "color_burn",
-            BlendMode::HardLight => "hard_light",
-            BlendMode::SoftLight => "soft_light",
-            BlendMode::Difference => "difference",
-            BlendMode::Exclusion => "exclusion",
-            BlendMode::Add => "add",
-            BlendMode::Subtract => "subtract",
-            BlendMode::Divide => "divide",
-        }
-    }
-
+pub trait Separable {
     /// The mode's own function, `B(cb, cs)`: what `over` *is*, ignoring weight.
     ///
     /// Arguments are working-space values and are not clamped. An out-of-range
     /// backdrop is a real value (the matrix's error, or a previous `add`), and
     /// hiding it here would hide it everywhere.
-    pub fn separable(self, cb: f32, cs: f32) -> f32 {
+    fn separable(&self, cb: f32, cs: f32) -> f32;
+}
+
+impl Separable for BlendMode {
+    fn separable(&self, cb: f32, cs: f32) -> f32 {
         match self {
             BlendMode::Normal => cs,
             BlendMode::Multiply => cb * cs,

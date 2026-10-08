@@ -5,7 +5,7 @@
 //! points at, rather than a prose description that drifts.
 
 use crate::anim::{Interp, Timebase};
-use crate::model::{Film, Filter, Transition};
+use crate::model::{BlendMode, Film, Filter, Grade, Transition};
 use schemars::{SchemaGenerator, r#gen::SchemaSettings, schema::RootSchema};
 use serde::Serialize;
 
@@ -92,6 +92,24 @@ pub fn schema_with_notes() -> serde_json::Value {
 
     let ops: Vec<String> = Filter::all().iter().map(|f| wire_name(f, "op")).collect();
 
+    // The blend vocabulary, read back out of the enum the way `ops` is. A
+    // hand-written list of fifteen mode names is a second source of truth for
+    // something the type already says, and the sixteenth mode is exactly the case
+    // a hand-written list gets wrong.
+    let blend_modes: Vec<String> = BlendMode::ALL
+        .iter()
+        .map(|m| m.name().to_string())
+        .collect();
+
+    // Every grade knob with the value that leaves it doing nothing. Derived, for
+    // the same reason: a list of six names typed beside the struct is a list that
+    // stops being true the moment a seventh knob is added, and an agent that is
+    // told the wrong neutral value writes a grade that is not the identity.
+    let grade: Vec<serde_json::Value> = Grade::declared_neutrals()
+        .into_iter()
+        .map(|(name, neutral)| serde_json::json!({ "knob": name, "neutral": neutral }))
+        .collect();
+
     let interps = or_list(
         &Interp::ALL
             .iter()
@@ -140,6 +158,36 @@ pub fn schema_with_notes() -> serde_json::Value {
                                  runs. Do not try to express animation as a filter string.",
                 "speed": "`speed` and `speed_curve` are mutually exclusive (E030). `clip speed` clears the curve when it \
                           sets a scalar.",
+                "track_order": "`order` on a video track decides which track paints over which, ascending, and \
+                                nothing else does — not the order the tracks appear in the file, not their ids. Two \
+                                video tracks sharing an `order` is E034: a z-order both of them claim is a \
+                                document that does not say what it means, so it is refused rather than tie-broken. \
+                                On an `audio` or `caption` track `order` is carried and ignored: beds are summed and \
+                                cues are drawn in track order, so neither has a z-order to be ambiguous about.",
+                "layer_opacity": "`opacity` runs 0.0 to 1.0 and is NOT the same knob as a transition's weight. \
+                                  A join multiplies its own weight into the layer's opacity, so a clip can be held \
+                                  at half opacity through a dissolve that is simultaneously at half weight. Outside \
+                                  0..=1 is E035.",
+                "blend_modes": blend_modes,
+                "blend": "A closed enum of blend modes, listed in `blend_modes` and derived from the type \
+                          rather than written out, so a mode added without a name here cannot happen. Inside a \
+                          transition the join's own mode is used instead — a dissolve is a cross-fade, not a mode \
+                          the clip chose — and outside one `blend` is the mode the clip composites with. It is \
+                          multiplied into the same weight a join would apply, so a `screen` layer under a \
+                          half-weight dissolve is a screen at half strength.",
+                "grade_knobs": serde_json::Value::Array(grade),
+                "grade": "Each entry of `grade` is a knob named once, as `value` (a constant) or `curve` (the same \
+                          parameter over the clip). The two are mutually exclusive (E036): there is no defined way to \
+                          hold a curve at a value the curve also passes through. Omitting a knob leaves it at the \
+                          `neutral` listed beside it, and omitting the whole block is the same as every knob being \
+                          neutral. `brightness`, `contrast`, `saturation` and `gamma` are also reachable as scalars \
+                          on a `color_adjust` filter; naming one in both places is E037, and `grade` is the superset.",
+                "pivot": "`pivot` is the centre a clip's scale and rotation happen about, as a fraction of the \
+                          clip's window — so `{x: 0.5, y: 0.5}` is exactly the centre of whatever part of the source \
+                          is visible, and is the same picture as naming no pivot at all. It is normalised rather than \
+                          counted in pixels because a quarter-size contact sheet is the same film frame at another \
+                          size: a pivot in pixels would be a quarter of itself there. Only `scale` and `rotate` read \
+                          it, so a pivot on a clip with neither is E039 rather than a field that does nothing.",
                 "frame_sequence": "A `frame_sequence` asset's `path` is a printf pattern over a directory of stills, \
                                   e.g. `render/frame_%05d.png` — not the directory. `film-lang asset add --sequence` \
                                   derives the pattern from the files and accepts either spelling.",
@@ -192,9 +240,45 @@ mod tests {
         );
     }
 
+    /// The version is pinned to a literal on purpose, and the bump is not
+    /// cosmetic.
+    ///
+    /// An old binary reading a newer document does not fail: `serde` ignores the
+    /// fields it has never heard of, so `track.order`, `clip.opacity`,
+    /// `clip.blend`, `clip.grade` and `clip.pivot` all vanish and the renderer
+    /// produces a *different film* with exit code 0. Nothing downstream can
+    /// notice, because there is no error to notice — which is why the only
+    /// defence is that the version string is compared exactly, and why adding a
+    /// field means adding a version.
     #[test]
     fn schema_states_its_version() {
-        assert_eq!(SCHEMA_VERSION, "film-lang/1");
+        assert_eq!(SCHEMA_VERSION, "film-lang/3");
+    }
+
+    /// The other half of the same claim: a document written for an older build is
+    /// *refused*, not quietly rendered. `/3` exists because of `/1`'s tracks
+    /// having no `order` and no way to name a blend mode, so an old document is
+    /// one this build cannot honestly render — and saying so is better than
+    /// rendering it as something it did not ask for.
+    #[test]
+    fn a_document_from_an_older_build_is_refused_r_than_rendered() {
+        for older in ["film-lang/1", "film-lang/2"] {
+            let film = Film {
+                schema_version: older.to_string(),
+                ..Film::default()
+            };
+            let report = crate::validate::validate(&film);
+            let issue = report
+                .issues
+                .iter()
+                .find(|i| i.code == "E001")
+                .unwrap_or_else(|| panic!("{older} must be refused, got {:?}", report.render()));
+            assert!(
+                issue.message.contains(older) && issue.message.contains(SCHEMA_VERSION),
+                "E001 must name both versions so an agent can see what it is holding: {}",
+                issue.message
+            );
+        }
     }
 
     #[test]
@@ -219,6 +303,12 @@ mod tests {
             "curve_interp",
             "curve_timing",
             "speed",
+            "track_order",
+            "layer_opacity",
+            "blend_modes",
+            "grade_knobs",
+            "grade",
+            "pivot",
             "frame_sequence",
             "frame_sequence_width",
             "frame_sequence_frames",

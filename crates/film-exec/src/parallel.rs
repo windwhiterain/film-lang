@@ -223,7 +223,7 @@ pub fn split_rows<'a, T>(values: &'a mut [T], rows: &[Range<u32>], width: u32) -
     let mut rest = values;
     let mut out = Vec::with_capacity(rows.len());
     for range in rows {
-        let count = range.len() as usize * width;
+        let count = range.len() * width;
         let (head, tail) = rest.split_at_mut(count);
         out.push(head);
         rest = tail;

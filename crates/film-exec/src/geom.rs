@@ -961,6 +961,19 @@ pub struct TransformTrack {
     pub window: Option<WindowTrack>,
     /// Whether `scale_x` / `scale_y` are multipliers or absolute sizes.
     pub scale_meaning: ScaleMeaning,
+    /// Which part of the window a scale and a rotation happen about, as a
+    /// fraction of the window's own size. `None` is the window's centre.
+    ///
+    /// A **fraction of the window** rather than a point, and that is the whole
+    /// design: a pivot says *which part of the picture* the move is about, and
+    /// the same film at a quarter size (SPEC C13's contact sheet) must move about
+    /// the same part. A pivot in pixels would be a quarter of itself there.
+    ///
+    /// It is a `film_ir` type, not a [`Pivot`] of this module, because it has not
+    /// been resolved yet - resolving it needs the window, and the window is a
+    /// per-frame value. One definition of "normalised to the window" therefore
+    /// lives in [`TransformTrack::at`], and the two are not interchangeable.
+    pub pivot: Option<film_ir::Pivot>,
 }
 
 /// Whether a scale property is a factor or an absolute size in output pixels.
@@ -1042,10 +1055,11 @@ impl TransformTrack {
             rotate: Property::constant(0.0),
             window: None,
             scale_meaning: ScaleMeaning::Factor,
+            pivot: None,
         }
     }
 
-    /// Resolve a clip's geometry from its filters, onto the clip-local clock.
+    /// Resolve a clip's geometry, onto the clip-local clock.
     ///
     /// The whole of the IR's geometry surface, and it is a small one on purpose:
     /// `crop`, `scale`, `rotate` and `motion` are alternatives or a stack, and
@@ -1055,12 +1069,23 @@ impl TransformTrack {
     /// same four properties here, in the same order, so a static filter and a
     /// one-key curve are the same transform rather than two kinds of it.
     ///
+    /// The clip's named `pivot` is read here too, and it is the one piece that is
+    /// not a filter. It stays a fraction of the window rather than a resolved
+    /// point, because the window is a per-frame value and resolving it at plan
+    /// time would pin a crop animation's pivot to its first frame.
+    ///
     /// Two repetitions of the same static filter take the last one. That is
     /// document order, which is at least *a* rule; refusing a film over a case the
     /// validator does not think worth a code would be worse.
     pub fn from_clip(clip: &film_ir::Clip) -> TransformTrack {
         use film_ir::Filter;
         let mut track = TransformTrack::identity();
+        // Read before the filters, and not from one: the pivot is a clip field,
+        // not a filter, so there is nothing to iterate and no "last one wins" to
+        // decide. A pivot of exactly (0.5, 0.5) is kept as stated rather than
+        // folded into `None`, because the document said it and a plan that
+        // reports what the document said is worth more than a byte saved.
+        track.pivot = clip.pivot;
         for filter in &clip.filters {
             match filter {
                 Filter::Crop { w, h, x, y } => {
@@ -1174,12 +1199,25 @@ impl TransformTrack {
             },
         };
         Transform {
-            // The pivot is the window's centre, declared here rather than defaulted
-            // where it is used. A window is a choice about *which* part of the
-            // source is visible, and scaling about its own centre is what makes a
-            // moving window a moving window instead of a zoom that happens to be
-            // cropped somewhere else.
-            pivot: centre_of(window),
+            // The pivot is the window's centre, unless the clip named another
+            // part of the window to move about. A window is a choice about
+            // *which* part of the source is visible, and scaling about its own
+            // centre is what makes a moving window a moving window instead of a
+            // zoom that happens to be cropped somewhere else.
+            //
+            // A named pivot is a fraction of the window, resolved here and
+            // nowhere else. `x + p.x * w` rather than a stored point, because the
+            // window moves: a pivot that is a fraction keeps pointing at the same
+            // part of the picture across a crop animation, which is what the
+            // document said, and it is also what makes a quarter-size contact
+            // sheet the same film frame (SPEC C13).
+            pivot: self.pivot.map_or_else(
+                || centre_of(window),
+                |pivot| Pivot {
+                    x: window.x as f32 + pivot.x as f32 * window.w as f32,
+                    y: window.y as f32 + pivot.y as f32 * window.h as f32,
+                },
+            ),
             window,
             scale,
             rotate: self.rotate.at(local) as f32,

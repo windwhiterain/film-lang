@@ -170,6 +170,17 @@ pub enum ExecError {
     #[error("clip `{clip}` references unknown asset `{asset}`")]
     UnknownAsset { clip: String, asset: String },
 
+    /// Two video tracks claim the same `order`, so the stack is not a stack.
+    ///
+    /// Its own variant rather than another `InvalidJoin` because the two are
+    /// about different things and an operator reading the message should not have
+    /// to work out which: one is a transition that cannot be composited, the
+    /// other is a document that never said which track is in front. The body is
+    /// the validator's own wording, so the plan and `film-lang validate` cannot
+    /// describe the same fault differently.
+    #[error("the video tracks do not stack:\n  {}", .issues.join("\n  "))]
+    SharedTrackOrder { issues: Vec<String> },
+
     #[error("speed must be a positive finite number, got {speed}")]
     SpeedNotPositive { speed: f64 },
 

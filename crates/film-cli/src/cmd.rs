@@ -388,6 +388,7 @@ pub fn skeleton(a: &SkeletonArgs, out: &Out) -> Result<(), CliError> {
     film.tracks.push(Track {
         id: "V1".into(),
         kind: TrackKind::Video,
+        order: 0,
         muted: false,
         clips: vec![],
     });
@@ -427,6 +428,10 @@ pub fn skeleton(a: &SkeletonArgs, out: &Out) -> Result<(), CliError> {
             at: Frame(0),
             speed: 1.0,
             speed_curve: None,
+            opacity: 1.0,
+            blend: film_ir::BlendMode::Normal,
+            grade: None,
+            pivot: None,
             transition_in: None,
             filters: vec![],
             caption: None,
@@ -690,6 +695,13 @@ pub fn patch(a: &PatchArgs, fallback: &Path, out: &Out) -> Result<(), CliError> 
                             }
                         },
                         muted: v.get("muted").and_then(|x| x.as_bool()).unwrap_or(false),
+                        // z-order is the document's to state, so a patch can set
+                        // it. A negative or non-integer value is not an order.
+                        order: v
+                            .get("order")
+                            .and_then(|x| x.as_u64())
+                            .map(|n| n as usize)
+                            .unwrap_or(0),
                         clips: vec![],
                     };
                     if let Some(clips) = v.get("clips") {
@@ -1490,6 +1502,13 @@ pub fn track(a: &TrackCmd, path: &Path, out: &Out) -> Result<(), CliError> {
             f.tracks.push(Track {
                 id: id.clone(),
                 kind,
+                order: f
+                    .tracks
+                    .iter()
+                    .map(|t| t.order)
+                    .max()
+                    .map(|top| top + 1)
+                    .unwrap_or(0),
                 muted: false,
                 clips: vec![],
             });
@@ -1697,6 +1716,10 @@ pub fn clip(a: &ClipCmd, path: &Path, out: &Out) -> Result<(), CliError> {
                 // a patch document, not through this command — SPEC C9 keeps
                 // new syntax in the IR rather than growing the CLI surface.
                 speed_curve: None,
+                opacity: 1.0,
+                blend: film_ir::BlendMode::Normal,
+                grade: None,
+                pivot: None,
                 transition_in: None,
                 filters: vec![],
                 caption: None,
@@ -2064,6 +2087,13 @@ pub fn caption(a: &CaptionCmd, path: &Path, out: &Out) -> Result<(), CliError> {
                 f.tracks.push(Track {
                     id: c.track.clone(),
                     kind: TrackKind::Caption,
+                    order: f
+                        .tracks
+                        .iter()
+                        .map(|t| t.order)
+                        .max()
+                        .map(|top| top + 1)
+                        .unwrap_or(0),
                     muted: false,
                     clips: vec![],
                 });
@@ -2122,6 +2152,10 @@ pub fn caption(a: &CaptionCmd, path: &Path, out: &Out) -> Result<(), CliError> {
                 at,
                 speed: 1.0,
                 speed_curve: None,
+                opacity: 1.0,
+                blend: film_ir::BlendMode::Normal,
+                grade: None,
+                pivot: None,
                 transition_in: None,
                 filters: vec![],
                 caption: Some(CaptionBody {

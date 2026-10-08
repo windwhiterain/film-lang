@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use film_gate::{Finding, GateOptions};
-use film_ir::{Asset, Clip, Film, Fps, MediaInfo, MediaKind, Track, TrackKind};
+use film_ir::{Asset, BlendMode, Clip, Film, Fps, MediaInfo, MediaKind, Track, TrackKind};
 
 /// `target/debug/tmp`, which Cargo sets for integration tests.
 pub fn work_dir() -> PathBuf {
@@ -62,6 +62,10 @@ pub fn clip(id: &str, asset: &str, src_in: i64, src_out: i64, at: i64) -> Clip {
         at: film_ir::Frame(at),
         speed: 1.0,
         speed_curve: None,
+        opacity: 1.0,
+        blend: BlendMode::Normal,
+        grade: None,
+        pivot: None,
         transition_in: None,
         filters: Vec::new(),
         caption: None,
@@ -74,6 +78,7 @@ pub fn track(id: &str, kind: TrackKind, clips: Vec<Clip>) -> Track {
     Track {
         id: id.to_string(),
         kind,
+        order: 0,
         muted: false,
         clips,
     }

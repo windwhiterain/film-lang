@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use film_ir::{Asset, Clip, Film, Fps, MediaInfo, MediaKind, Track, TrackKind};
+use film_ir::{Asset, BlendMode, Clip, Film, Fps, MediaInfo, MediaKind, Track, TrackKind};
 
 /// `target/debug/tmp`, which Cargo sets for integration tests.
 pub fn work_dir() -> PathBuf {
@@ -95,6 +95,7 @@ pub fn minimal_film() -> Film {
     film.tracks.push(Track {
         id: "V1".into(),
         kind: TrackKind::Video,
+        order: 0,
         muted: false,
         clips: vec![],
     });
@@ -161,6 +162,10 @@ pub fn clip(id: &str, asset: &str, src_in: i64, src_out: i64, at: i64) -> Clip {
         at: film_ir::Frame(at),
         speed: 1.0,
         speed_curve: None,
+        opacity: 1.0,
+        blend: BlendMode::Normal,
+        grade: None,
+        pivot: None,
         transition_in: None,
         filters: vec![],
         caption: None,
@@ -173,6 +178,7 @@ pub fn track(clips: Vec<Clip>) -> Track {
     Track {
         id: "V1".into(),
         kind: TrackKind::Video,
+        order: 0,
         muted: false,
         clips,
     }

@@ -80,13 +80,19 @@ use crate::property::Property;
 ///
 /// D65, the white of BT.709 — the primaries SPEC §3 declares — so an unset
 /// temperature means "no white balance", not "a slight one".
-pub const REFERENCE_KELVIN: f32 = 6500.0;
+///
+/// The number lives in [`film_ir`], because a validator that has to answer "is
+/// this constant on the daylight locus?" needs the same three numbers and a
+/// second copy is a second answer. The type is `f32` rather than `f64` on
+/// purpose: this is the only place the working domain is `f32`, and widening it
+/// here would change the gains the published matrix produces.
+pub use film_ir::REFERENCE_KELVIN;
 
 /// The lowest temperature the CIE daylight locus is defined for.
-pub const KELVIN_MIN: f32 = 4000.0;
+pub use film_ir::KELVIN_MIN;
 
 /// The highest temperature the CIE daylight locus is defined for.
-pub const KELVIN_MAX: f32 = 7000.0;
+pub use film_ir::KELVIN_MAX;
 
 /// Every graded parameter of one clip, each with its own cursor.
 ///
@@ -140,24 +146,59 @@ impl Grade {
             && self.temperature.is_constant()
     }
 
-    /// Resolve a clip's grade from its filters.
+    /// Resolve a clip's grade from its document.
     ///
-    /// The IR carries four of the six parameters, as scalars, on
-    /// `Filter::ColorAdjust`; each lowers to a constant [`Property`], which is the
-    /// whole of the "constant is a one-key curve" relation. **Exposure and
-    /// temperature have no IR carrier yet** — SPEC §4 sketches a `grade` block that
-    /// `film_ir::Clip` does not have, and an IR field cannot be added from here
-    /// without moving the ground under everything already pinned. So the two are
-    /// animatable in this type and settable by a caller, and a JSON document has to
-    /// name them through a later IR upgrade. The consequence is recorded rather
-    /// than hidden: a film in the wild cannot yet ask for `+1 stop`, and nothing
-    /// about this module pretends otherwise.
+    /// Two carriers, and the order between them is a decision rather than an
+    /// accident. [`film_ir::Clip::grade`] is the superset: it names all six
+    /// parameters, each as a constant or a curve, and `Filter::ColorAdjust` is
+    /// the older spelling of four of them as constants. The block is read first
+    /// and the filter second, so **the filter wins** where both are present —
+    /// and the validator refuses that case as E037 rather than letting the
+    /// precedence decide it silently. Reading them in the other order would make
+    /// the block unreachable for those four knobs.
+    ///
+    /// Every knob lowers to a [`Property`]: a constant is a one-key curve, which
+    /// is the whole of the "constant is a curve" relation and the reason there is
+    /// no "was it animated?" branch anywhere downstream. A knob that says
+    /// nothing at all leaves the neutral value in place, so an absent block, an
+    /// empty block and a block of six neutrals all produce the same bytes.
+    ///
+    /// A curve's keys are counted in whichever clock the IR declared and are
+    /// rewritten onto the clip-local one by [`crate::geom::local`], exactly as
+    /// a motion curve is. Getting that wrong moves every key by `src_in`, and it
+    /// is invisible on a clip at frame zero and wrong on every other clip.
     ///
     /// The position of the `ColorAdjust` filter in the clip's filter list does not
     /// matter: the order is the module's, not the document's.
     pub fn from_clip(clip: &film_ir::Clip) -> Grade {
         use film_ir::Filter;
         let mut grade = Grade::default();
+        if let Some(block) = &clip.grade {
+            let animated = |knob: &film_ir::Curve| {
+                Property::from_curve(crate::geom::local(knob, clip.src_in, clip.at))
+            };
+            let knob = |property: &mut Property, knob: &film_ir::Knob| {
+                match (knob.constant(), &knob.curve) {
+                    (Some(_), Some(curve)) => {
+                        // E036, and unreachable through the validator. Both are
+                        // stated here so a plan built from a hand-written struct
+                        // rather than a validated document is not silently
+                        // wrong: the curve wins, which is the animated reading of
+                        // a knob that also holds a constant.
+                        *property = animated(curve);
+                    }
+                    (Some(value), None) => *property = Property::constant(value),
+                    (None, Some(curve)) => *property = animated(curve),
+                    (None, None) => {}
+                }
+            };
+            knob(&mut grade.brightness, &block.brightness);
+            knob(&mut grade.contrast, &block.contrast);
+            knob(&mut grade.saturation, &block.saturation);
+            knob(&mut grade.gamma, &block.gamma);
+            knob(&mut grade.exposure, &block.exposure);
+            knob(&mut grade.temperature, &block.temperature);
+        }
         for filter in &clip.filters {
             let Filter::ColorAdjust {
                 brightness,

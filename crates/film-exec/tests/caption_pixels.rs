@@ -177,7 +177,12 @@ fn caption_track(cues: &[Cue]) -> film_ir::Track {
     )
 }
 
-fn render(plan: &Plan, root: &Path, working: Working, range: std::ops::Range<Frame>) -> Vec<Canvas> {
+fn render(
+    plan: &Plan,
+    root: &Path,
+    working: Working,
+    range: std::ops::Range<Frame>,
+) -> Vec<Canvas> {
     let view = View::scaled(CANVAS, Scale::FULL, working);
     let mut renderer = Renderer::new(plan.clone(), root, view, DecodeConfig::default());
     renderer
@@ -216,7 +221,10 @@ impl Changed {
 /// copied through bit for bit, so anything else would be a tolerance hiding a real
 /// difference somewhere else.
 fn changed_by(without: &Canvas, with: &Canvas) -> Changed {
-    assert_eq!(without.timeline, with.timeline, "comparing different frames");
+    assert_eq!(
+        without.timeline, with.timeline,
+        "comparing different frames"
+    );
     let w = with.width as usize;
     let mut out = Changed {
         pixels: 0,
@@ -232,10 +240,7 @@ fn changed_by(without: &Canvas, with: &Canvas) -> Changed {
         let r = with.rgb[i * 3];
         let g = with.rgb[i * 3 + 1];
         let b = with.rgb[i * 3 + 2];
-        if r == without.rgb[i * 3]
-            && g == without.rgb[i * 3 + 1]
-            && b == without.rgb[i * 3 + 2]
-        {
+        if r == without.rgb[i * 3] && g == without.rgb[i * 3 + 1] && b == without.rgb[i * 3 + 2] {
             continue;
         }
         let (x, y) = ((i % w) as u32, (i / w) as u32);
@@ -303,7 +308,10 @@ fn a_caption_visibly_changes_the_picture() {
     let above = (0..(margin as usize * CANVAS.0 as usize))
         .filter(|i| with[0].rgb[i * 3] != bare[0].rgb[i * 3])
         .count();
-    assert_eq!(above, 0, "the caption moved {above} pixels above the margin");
+    assert_eq!(
+        above, 0,
+        "the caption moved {above} pixels above the margin"
+    );
 
     // Every frame carries it: a caption drawn on one frame out of six is a
     // caption whose timing is wrong.
@@ -330,11 +338,7 @@ fn a_captions_position_is_where_the_film_asked_for_it() {
             position,
             ..plain_style()
         };
-        let f = fixture(
-            &format!("pos-{tag}"),
-            2,
-            &[cue(0, 2, "X", Some(style))],
-        );
+        let f = fixture(&format!("pos-{tag}"), 2, &[cue(0, 2, "X", Some(style))]);
         let bare = render(&f.without, &f.root, Working::Linear, Frame(0)..Frame(2));
         let with = render(&f.with, &f.root, Working::Linear, Frame(0)..Frame(2));
         first_changed(&bare, &with)
@@ -390,7 +394,10 @@ fn cjk_text_survives_libass_and_directwrite() {
         first_changed(&bare, &with)
     };
     let cjk = width_of("cjk", "画外音");
-    assert!(cjk.pixels > 500, "the CJK caption drew almost nothing: {cjk:?}");
+    assert!(
+        cjk.pixels > 500,
+        "the CJK caption drew almost nothing: {cjk:?}"
+    );
     let latin = width_of("latin", "abc");
 
     assert!(
@@ -561,7 +568,8 @@ fn an_overlay_is_mixed_into_the_canvas_and_not_copied() {
     }
     for c in 0..3 {
         assert_eq!(
-            at(2)[c], 0.5,
+            at(2)[c],
+            0.5,
             "a pixel with no coverage must not be written at all, and especially \
              not towards its own colour"
         );
@@ -581,7 +589,10 @@ fn an_overlay_the_wrong_size_is_refused_rather_than_cropped() {
     };
     let mut canvas = Canvas::sized(2, 2, Working::Linear, Frame(0));
     let err = support::expect_error(overlay.composite_onto(&mut canvas, Working::Linear));
-    assert!(err.to_string().contains("4x4"), "the refusal names both sizes: {err}");
+    assert!(
+        err.to_string().contains("4x4"),
+        "the refusal names both sizes: {err}"
+    );
 }
 
 #[test]

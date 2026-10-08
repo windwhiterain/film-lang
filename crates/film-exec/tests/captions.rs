@@ -811,7 +811,10 @@ fn a_rasteriser_that_cannot_draw_a_frame_is_an_error_rather_than_a_missing_capti
     .expect("ffmpeg carries libass on this machine");
     let err = expect_error(raster.overlay_at(Frame(7)));
     let text = err.to_string();
-    assert!(matches!(err, ExecError::CaptionOverlayShort { .. }), "{err:?}");
+    assert!(
+        matches!(err, ExecError::CaptionOverlayShort { .. }),
+        "{err:?}"
+    );
     assert!(text.contains("caption rasteriser"), "{text}");
 
     // And the same rule in the other direction: an empty window is not something
@@ -827,5 +830,8 @@ fn a_rasteriser_that_cannot_draw_a_frame_is_an_error_rather_than_a_missing_capti
         &[],
         Path::new("."),
     ));
-    assert!(matches!(err, ExecError::CaptionOverlayShort { .. }), "{err:?}");
+    assert!(
+        matches!(err, ExecError::CaptionOverlayShort { .. }),
+        "{err:?}"
+    );
 }

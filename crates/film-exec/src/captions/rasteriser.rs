@@ -290,7 +290,10 @@ impl Rasteriser {
         let script = work_dir.join(&name);
         // The document, written by the same function `--plan-only` publishes it
         // with, so the pixels and the audit cannot disagree.
-        std::fs::write(&script, document(cues, window.fps, window.width, window.height))?;
+        std::fs::write(
+            &script,
+            document(cues, window.fps, window.width, window.height),
+        )?;
 
         let args = raster_args(window, &name);
         let exe = tool_path("ffmpeg")?;

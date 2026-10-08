@@ -320,6 +320,14 @@ impl Transform {
         // pixel that is then rejected, never produce one that is not there.
         let region = grow(intersect(bbox, canvas_rect(canvas))?, 1);
 
+        // The mapping's anchor: the box's centre, plus the fraction the box's
+        // rounding of the pan threw away. Centring is the decision; carrying the
+        // fraction is what stops that decision costing every sub-pixel pan.
+        let centre = Point {
+            x: left as f32 + bbox_width as f32 / 2.0 + (self.pan.x - self.pan.x.round()),
+            y: top as f32 + bbox_height as f32 / 2.0 + (self.pan.y - self.pan.y.round()),
+        };
+
         Some(Placement {
             source,
             bbox,
@@ -329,19 +337,12 @@ impl Transform {
             kernel_y: kernel_for(source.h, bbox_height),
             pivot: self.pivot,
             scale,
-            pan: self.pan,
+            centre,
             cos,
             sin,
         })
     }
 
-    /// Resample `layer` through this transform into `into`.
-    ///
-    /// `into` must already be prepared for the canvas size; it is not resized
-    /// here, so a frame loop pays for the buffer once. Pixels the transform does
-    /// not cover are left **uncovered** rather than filled: a rotation's vacated
-    /// corner shows the layer beneath, and a picture panned off the edge does not
-    /// leave a black stripe behind it.
     /// Resample `layer` through this transform into `into`.
     ///
     /// `into` must already be prepared for the canvas size; it is not resized
@@ -489,7 +490,15 @@ pub struct Placement {
     pub kernel_y: Kernel,
     pub pivot: Pivot,
     pub scale: ScaleFactor,
-    pub pan: Point,
+    /// Where the content's centre sits on the canvas, in **continuous** canvas
+    /// coordinates.
+    ///
+    /// Not `bbox`'s centre: the box is a pixel rectangle, so it carries a
+    /// rounded pan, and anchoring on it would quantise every pan to whole output
+    /// pixels. A pan of half a pixel has to move the picture half a pixel —
+    /// sub-pixel drift is most of what makes a move look smooth. This is the box's
+    /// centre plus the fraction `place` dropped when it rounded.
+    centre: Point,
     cos: f32,
     sin: f32,
 }
@@ -497,53 +506,38 @@ pub struct Placement {
 impl Placement {
     /// The source point under a canvas point.
     ///
-    /// The inverse of `pivot + R(theta) * (S * (p - pivot)) + pan`, so the
-    /// rotation runs the other way and the scale divides. The pivot and the pan
-    /// are subtracted together because the pivot's own image sits at
-    /// `pivot + pan`: a pan translates the finished picture, so the two move as
-    /// one.
+    /// The inverse of `centre + R(theta) * (S * (p - pivot))`, where `centre` is
+    /// the **centre of [`Placement::bbox`]** — the box the placement already
+    /// computed, centred on the canvas and carrying the pan.
     ///
-    /// # ⚠ This and `bbox` are two different placement models, and they disagree
+    /// **The anchor is the box's centre, not the pivot's own coordinates.** That
+    /// is the whole of the fix, and it is what makes `bbox` and the coverage mask
+    /// describe the same rectangle: the pivot's *image* lands at the box's centre,
+    /// so wherever the box says the content is, the mapping agrees.
     ///
-    /// [`Placement::bbox`] centres the *scaled content* on the canvas, while this
-    /// mapping scales about the *pivot* and treats the pivot's own source
-    /// coordinate as its canvas coordinate. The two differ by `(1 - s) * pivot` —
-    /// which is **zero when the scale is one and the picture is the canvas's
-    /// size**, and grows from there.
+    /// The earlier version subtracted `pivot + pan` instead, which treated the
+    /// pivot's **source** coordinate as its canvas coordinate. The two models
+    /// differ by `(1 - s) * pivot`, which is **zero when the scale is one and the
+    /// picture is the canvas's size** — so nearly every geometry fixture in the
+    /// tree could not see the disagreement. Measured for a 4x2 picture on an 8x4
+    /// canvas at scale 1.0, the old mapping painted rows 0..1 columns 1..3: the
+    /// picture sat in the top-left corner, displaced by `(-1, -1)` from the box
+    /// that reported it, with its right column then clipped by a region computed
+    /// from the correct box.
     ///
-    /// Measured, for a 4x2 picture on an 8x4 canvas at scale 1.0:
+    /// `numeric::Finish` already says a frame smaller than the canvas is centred,
+    /// which is this model and not the other one. The rotation agrees with it
+    /// rather than conflicting: for a rotation `bbox` is the output size, itself
+    /// centred, so a rotated layer turns about the canvas centre — the same answer
+    /// a centred layer gives when the scale is one.
     ///
-    /// | | |
-    /// |---|---|
-    /// | `bbox` | `{x: 2, y: 1, w: 4, h: 2}` — correctly centred |
-    /// | `region` | `{x: 1, y: 0, w: 6, h: 4}` — the box grown by one, as documented |
-    /// | covered pixels | rows 0..1, columns 1..3 — 6 of them |
-    ///
-    /// So the picture is painted in the top-left corner, displaced by
-    /// `(-1, -1)` from the box that reports it, and its right column is then
-    /// clipped away by a region computed from the correct box. `region`'s one-pixel
-    /// halo is **not** the cause: it is deliberate and documented, and a generous
-    /// rectangle can only cost a look at a pixel that is then rejected.
-    ///
-    /// ## Why it is still here
-    ///
-    /// Choosing between the models is not a typo fix. `numeric::Finish`'s own doc
-    /// says a frame smaller than the canvas is centred, which is the `bbox` model;
-    /// but `tests/geometry.rs` pins the other one in the same test bodies —
-    /// `a_named_pivot_is_the_pivot_that_is_used` asserts `bbox.x == -200`
-    /// (centred) and a bar edge of `160` (pivot) at once, and
-    /// `a_rotation_turns_counter_clockwise_about_the_pivot` says "the bottom-left
-    /// of the box" while expecting the middle-left. The push-in recipe is
-    /// affected too: today a 200x100 window at 2.0 on a 400x200 canvas is a
-    /// magnification *centred* with smeared edges, where "a magnification of real
-    /// source pixels filling the canvas" would be 2x about the window's origin.
-    ///
-    /// One of those is what the project wants and the other is not, and the
-    /// choice moves every cropped, scaled and zoomed render. It is recorded here
-    /// rather than settled by the agent that found it.
+    /// Deriving the anchor from the box also stops the pan being counted twice.
+    /// `place` already folds `pan` into the box's position (rounded, because the
+    /// box is an integer rectangle), so subtracting `placement.pan` again here was
+    /// applying the whole pan a second time against a box that had already moved.
     pub fn preimage(&self, x: f32, y: f32) -> (f32, f32) {
-        let dx = x - self.pivot.x - self.pan.x;
-        let dy = y - self.pivot.y - self.pan.y;
+        let dx = x - self.centre.x;
+        let dy = y - self.centre.y;
         (
             self.pivot.x + (self.cos * dx - self.sin * dy) / self.scale.x,
             self.pivot.y + (self.sin * dx + self.cos * dy) / self.scale.y,
@@ -591,20 +585,26 @@ impl Placement {
 
 /// What one draw call wrote.
 ///
-/// # Which of these two rectangles is the truth
+/// # The two rectangles, and what each is authoritative about
 ///
-/// **`covered` is. `bbox` is not, and for a box smaller than the canvas the two
-/// disagree.** The pixels this draw wrote are the `covered` mask, `covered` counts
-/// them, and [`Placed::is_fully_covered`] reads the mask. `bbox` reports where the
-/// box *should* be centred on the canvas, which today the sampling does not
-/// agree with — see the note on [`Placement::preimage`], which has the measured
-/// numbers and the two candidate models. A caller reasoning about coverage must
-/// use `covered`; a caller reasoning about where the layer is *going* is reading
-/// `bbox`, which is a placement decision rather than a report of one.
+/// `bbox` and the `covered` mask describe the same rectangle whenever the scale
+/// leaves the content's size even, and the mapping is anchored on the box's
+/// centre so that is the normal case. They are **not** interchangeable in
+/// general, for two reasons that are both structural rather than accidental:
 ///
-/// A caller should not have to know that, and fixing it moves every cropped,
-/// scaled and zoomed render, so it is stated here rather than left to be
-/// discovered from a one-pixel seam.
+/// 1. `bbox` is **even-ized**. A content of 6x3 reports a box of 6x2, so no mask
+///    anchored on it can be the size of a 6x3 content. `numeric::even_pixel`
+///    exists because an output size has to be even, not because the content is.
+/// 2. `bbox` is **integral**. A pan of half a pixel puts the content between two
+///    pixel columns, and no integer rectangle can be where it is. The mapping
+///    carries the fraction; the box cannot.
+///
+/// So: the pixels this draw wrote are the `covered` mask, `covered` counts them,
+/// and [`Placed::is_fully_covered`] reads the mask — that is always the truth
+/// about *coverage*. `bbox` is a **placement** report: where the layer is
+/// intended to sit, quantised to whole pixels. A caller reasoning about coverage
+/// must use `covered`; a caller reasoning about where the layer is *going* is
+/// reading `bbox`, and must not expect a fractional answer from it.
 ///
 /// `region` is the one rectangle that is authoritative about *itself*: it is the
 /// loop bound, grown by one pixel so a fractional pan cannot fall outside it, and

@@ -173,16 +173,125 @@ fn a_picture_at_the_canvas_size_covers_exactly_its_own_box() {
     );
 }
 
-/// The disagreement, stated as a fact about the current build rather than pinned
-/// as a specification.
+/// The invariant the decision settled: a picture smaller than its canvas is
+/// **centred**, not placed against an edge.
 ///
-/// This asserts the *shape* of the disagreement — that the mask is displaced from
-/// the box rather than merely a different size — and deliberately does **not**
-/// assert the displacement, so that fixing it does not fail this test. What it
-/// leaves behind is a check that the two numbers still describe the same draw,
-/// which is the property a fix has to keep.
+/// This is deliberately not "the mask equals `bbox`". Those are two different
+/// quantities. `bbox` is the **even-ized** box, so a content of 6x3 at scale
+/// 1.5 reports a box of 6x2 — and no mapping anchored on the box can make a
+/// mask the size of a 6x3 content. The two coincide only when the scale leaves
+/// the size even, which is exactly why the old disagreement was invisible in
+/// almost every fixture: at scale one, on a picture the size of its canvas, they
+/// were the same rectangle twice.
+///
+/// What must hold at every scale is **symmetry**: as much margin on the left as
+/// on the right, and as much above as below. That is what "centred" means, and
+/// it is what the old pivot-anchored mapping broke.
 #[test]
-fn a_smaller_picture_is_drawn_where_the_box_says_it_is_not() {
+fn a_picture_smaller_than_its_canvas_is_centred_at_every_scale() {
+    // 4x2 on 8x4: smaller on both axes, small enough that centring is a question
+    // rather than a fill. Scale 1.0 is included because it is the one case where
+    // the two old models agreed; 1.5 is included because the even-ized box and
+    // the true content differ there.
+    for scale in [0.5f32, 0.75, 1.0, 1.25, 1.5, 2.0] {
+        let (placed, drawn) = draw((4, 2), (8, 4), 0.0, scale);
+        let columns: Vec<u32> = all_runs(&placed, 4)
+            .iter()
+            .filter(|(_, c)| !c.is_empty())
+            .flat_map(|(_, c)| c.iter().copied())
+            .flat_map(|(from, to)| from..=to)
+            .collect();
+        assert!(
+            !columns.is_empty(),
+            "at scale {scale}: nothing was drawn at all, which is not centring"
+        );
+
+        let left_margin = *columns.first().expect("non-empty");
+        let right_margin = 8 - (columns.last().expect("non-empty") + 1);
+        assert_eq!(
+            left_margin, right_margin,
+            "at scale {scale}: {left_margin} column(s) of margin on the left and \
+             {right_margin} on the right of the 8-wide canvas, so the content is not \
+             centred (drawn {columns:?}, box {:?})",
+            drawn.bbox
+        );
+
+        assert_eq!(
+            (
+                drawn.bbox.x as f32 + drawn.bbox.w as f32 / 2.0,
+                drawn.bbox.y as f32 + drawn.bbox.h as f32 / 2.0
+            ),
+            (4.0, 2.0),
+            "at scale {scale}: the box's own centre must be the canvas centre, or \
+             'centred' is being asserted about a box that is not centred either"
+        );
+    }
+}
+
+/// At the scales where the even-ized box and the true content are the same
+/// rectangle, the mask and the box must agree exactly — every edge, not just the
+/// first.
+///
+/// This is the case the whole disagreement was hiding behind, and it is the one
+/// where a caller reading `bbox` to reason about coverage gets the truth.
+#[test]
+fn an_evenly_scaled_picture_is_drawn_exactly_where_the_box_says_it_is() {
+    for scale in [1.0f32, 2.0] {
+        let (placed, drawn) = draw((4, 2), (8, 4), 0.0, scale);
+        let runs = all_runs(&placed, 4);
+        let columns: Vec<u32> = runs
+            .iter()
+            .filter(|(_, c)| !c.is_empty())
+            .flat_map(|(_, c)| c.iter().copied())
+            .flat_map(|(from, to)| from..=to)
+            .collect();
+        let rows: Vec<u32> = runs
+            .iter()
+            .filter(|(_, c)| !c.is_empty())
+            .map(|(r, _)| *r)
+            .collect();
+
+        assert_eq!(
+            columns.first().copied(),
+            Some(drawn.bbox.x as u32),
+            "at scale {scale}: drawn from column {:?} while the box says {}",
+            columns.first(),
+            drawn.bbox.x
+        );
+        assert_eq!(
+            columns.last().copied().map(|c| c + 1),
+            Some((drawn.bbox.x as u32) + drawn.bbox.w),
+            "at scale {scale}: the last drawn column does not reach the box's right \
+             edge, so the mask is narrower than the box that reports it"
+        );
+        assert_eq!(
+            rows.first().copied(),
+            Some(drawn.bbox.y as u32),
+            "at scale {scale}: drawn from row {:?} while the box says {}",
+            rows.first(),
+            drawn.bbox.y
+        );
+        assert_eq!(
+            rows.last().copied().map(|r| r + 1),
+            Some((drawn.bbox.y as u32) + drawn.bbox.h),
+            "at scale {scale}: the last drawn row does not reach the box's bottom edge"
+        );
+        assert_eq!(
+            drawn.covered,
+            (drawn.bbox.w * drawn.bbox.h) as u64,
+            "at scale {scale}: covered count is not the box's area, so something \
+             inside the box is being left uncovered"
+        );
+    }
+}
+
+/// A picture smaller than its canvas is centred, not placed in a corner.
+///
+/// This is the specific behaviour the decision settled, and it is the shape a
+/// viewer would call broken: a 4x2 clip in an 8x4 frame is a letterbox, and
+/// nothing in this project should paint it against the top-left corner.
+#[test]
+fn a_picture_smaller_than_its_canvas_is_centred() {
     let (placed, drawn) = draw((4, 2), (8, 4), 0.0, 1.0);
     let runs = all_runs(&placed, 4);
     let first = runs
@@ -191,20 +300,11 @@ fn a_smaller_picture_is_drawn_where_the_box_says_it_is_not() {
         .map(|(from, _)| from)
         .min()
         .expect("something is drawn");
-    println!(
-        "4x2 on 8x4: bbox {:?}, region {:?}, covered {}, rows {runs:?}",
-        drawn.bbox, drawn.region, drawn.covered
-    );
     assert_eq!(
-        first, 1,
-        "the picture is drawn from column 1 while the box says column 2 -- see \
-         geom::Placement::preimage, which records the two models and the decision \
-         this is waiting on"
-    );
-    assert_ne!(
-        drawn.bbox.x as u32, first,
-        "and the two are genuinely different numbers rather than a rounding of one \
-         another, which is what makes this a disagreement and not a convention"
+        (first, drawn.bbox.x),
+        (2, 2),
+        "a 4x2 picture on an 8x4 canvas has 2 columns of margin on each side, so \
+         it must be drawn from column 2; the box says 2 and the draw must agree"
     );
 }
 
